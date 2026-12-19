@@ -99,6 +99,9 @@ class BeatRecord:
     lessons_reinforced_by_prediction: int = 0
     lessons_contradicted_by_prediction: int = 0
     early_extractions: int = 0
+    # What the plan step's evaluation found in a beat ({} without a step):
+    # result, followed, claim, reason, excused, structured.
+    plan_progress: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -331,6 +334,7 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
         record.lessons_contradicted_by_prediction = (updates["prediction_contradicted"]
                                                      - updates_before.get("prediction_contradicted", 0))
         record.early_extractions = learning.early_extractions - early_before
+    record.plan_progress = dict(result.get("plan_progress") or {})
     if recall_seconds is not None:
         recall_seconds.append(float(result.get("recall_seconds") or 0.0))
     label_for = getattr(llm, "label_for", None)

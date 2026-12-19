@@ -136,7 +136,8 @@ class TestTitles(unittest.TestCase):
         self.assertEqual(make_plan("step_completed", "g", "call a friend").title, "Plan step done: call a friend")
         self.assertEqual(make_plan("replanned", "g", "s1").title, "Replanned: g, first step s1")
         self.assertEqual(make_plan("completed", "g", "").title, "Plan finished: g")
-        self.assertEqual(make_plan("overridden", "g", "s").title, "Plan step skipped for an urgent need")
+        self.assertEqual(make_plan("overridden", "g", "s").title, "Plan step set aside")
+        self.assertEqual(make_plan("suspended", "g", "s").title, "Plan step set aside for an urgent need")
         self.assertEqual(make_move("Jenbina's House", "Coupa Cafe").title, "Walked from Jenbina's House to Coupa Cafe")
 
     def test_thought_keeps_full_text(self):
@@ -226,7 +227,9 @@ class TestRecording(unittest.TestCase):
 
     def test_plan_events(self):
         self.assertEqual(record_plan_step(self.log, "step_completed", "g", "call").title, "Plan step done: call")
-        self.assertEqual(record_plan_step(self.log, "step_overridden", "g", "call").title, "Plan step skipped for an urgent need")
+        self.assertEqual(record_plan_step(self.log, "step_overridden", "g", "call").title, "Plan step set aside")
+        self.assertEqual(record_plan_step(self.log, "step_suspended", "g", "call").title,
+                         "Plan step set aside for an urgent need")
         self.assertIsNone(record_plan_step(self.log, None, "g", "call"))
         plan = SimpleNamespace(goal_description="g", steps=[SimpleNamespace(description="s1")])
         self.assertEqual(record_replan(self.log, plan).title, "Replanned: g, first step s1")

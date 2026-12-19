@@ -114,7 +114,8 @@ LLM Integration (LangChain → OpenAI)
 - **Environment (`core/environment/`):** World simulation with locations (Palo Alto-based), weather, and dynamic events. With `JENBINA_WORLD=minecraft`, `core/environment/minecraft/` replaces it with a private Minecraft world: the scene and the available actions are read from the world, and needs are credited from what actually happened there.
 - **Goals (`core/goals/`):** Short/mid/long-term objective generation and tracking.
 - **Learning (`core/learning/`):** Experience recording, lesson extraction, confidence tracking. Surprise is the learning signal (`prediction.py`, pure): after the outcome is known the beat compares the decision's prediction with the needs that actually rose by at least 1 point (read right after crediting, before decay; needs already at their ceiling are not held against her) and whether it was done. The prediction *held* when it was done and at least half of the predicted needs rose; surprise is the chance she gave when it did not hold (a confident failure is the largest), otherwise the larger of the share missed, 0.3 × the share of gains she did not name, and (1 − chance)/2. The experience records prediction, outcome and surprise; named lessons are reinforced when the prediction held and weakened when it failed (satisfaction decides only without a prediction); extraction shows "expected X, got Y" for experiences with surprise ≥ 0.5, and a surprise ≥ 0.75 extracts at once, at most once per 12 experiences. A surprise raises curiosity (`notice_surprise`), and one ≥ 0.5 is a `surprise` life event her autobiography weighs by its size. Her calibration (last 50 checks of chance against held) is saved with the learning system and given to the decide prompt as one line.
-- **How an action has consequences:** the decide step returns the sentence (`chosen_action`) and structure: `action_category` (an executor key from `ACTION_KEYS` in `core/needs/maslow_decision_chain.py`, or `"none"`), `destination` (a known place or null), `plan_step` (`"follow"`/`"defer"`/null), `goal_ids`, `lesson_ids`, `confidence` (that this is the right choice) and `prediction` (`{"improves": [need names], "chance": 0..1}`: the needs she expects to rise and how likely the action is to work as intended; validated by `parse_prediction`, unknown needs dropped, unusable means no prediction). In the described world `resolve_consequences` (`core/simulation_runner.py`) credits needs and moves her from the fields and reads the sentence (`match_action_key`, `_detect_location_from_action`) only when a field is absent or invalid. The ids are recorded on the experience: named goals advance on a good outcome (advancing restores confidence; decay abandons only neglected goals), `"follow"`/`"defer"` decide whether the plan step was taken, and named lessons are the ones reinforced or weakened. Substring matching remains only as the fallback. Goals and lessons carry short ids (`g-…`, `l-…`) that survive saving.
+- **How an action has consequences:** the decide step returns the sentence (`chosen_action`) and structure: `action_category` (an executor key from `ACTION_KEYS` in `core/needs/maslow_decision_chain.py`, or `"none"`), `destination` (a known place or null), `plan_step` (`"follow"`/`"defer"`/null), `plan_defer_reason` (`"urgent_need"`/`"not_possible"`/`"plan_obsolete"`/null), `goal_ids`, `lesson_ids`, `confidence` (that this is the right choice) and `prediction` (`{"improves": [need names], "chance": 0..1}`: the needs she expects to rise and how likely the action is to work as intended; validated by `parse_prediction`, unknown needs dropped, unusable means no prediction). In the described world `resolve_consequences` (`core/simulation_runner.py`) credits needs and moves her from the fields and reads the sentence (`match_action_key`, `_detect_location_from_action`) only when a field is absent or invalid. The ids are recorded on the experience: named goals advance on a good outcome (advancing restores confidence; decay abandons only neglected goals), and named lessons are the ones reinforced or weakened. Substring matching remains only as the fallback. Goals and lessons carry short ids (`g-…`, `l-…`) that survive saving.
+- **Plans (`core/planning/planning_system.py`):** a plan step carries the same structure, `action_category` and `destination`, validated against the sets the planner is told (any key and known place in the described world; in a real world the keys its scene offers and no place); invalid values become null and the text hint stays the fallback. A step with structure is followed when what she actually did matches it (the key attempted, being at the destination) whatever `plan_step` claims, and completed only when the world credited it (in Minecraft, only what the bridge says happened); without structure the claim, then the text, decides as before. With no urgent need (`urgent_needs`: a low physiological need, a critical safety need, a deprived need) following the step is the default she is shown. A deferral for an urgent need her needs confirm (and her action serves) suspends the plan without counting; other deferrals count toward a replan, `plan_obsolete` at once; a replan keeps completed steps. Plans are worked on by goal horizon; the described world's narrator is told her next step (`format_intention`). Finishing a plan reaches a short-term goal, advances a longer one, and lands on the timeline (so in her autobiography).
 
 ## Common Commands
 
@@ -202,11 +203,12 @@ crediting through the fields is an upper bound; it spoils one field in ten
 of simulated time through the host's rhythm with `ScriptedLLM`, a seeded
 double that recognises each prompt by a marker, and prints metrics: action
 variety and crediting, needs, goals, plans, lessons, held-back and failed
-beats, LLM calls per beat, places visited and predictions (share with a
-usable prediction, hit rate, mean surprise, calibration gap, lessons judged
-by predictions, extractions a surprise brought forward). The scripted
-prediction is right except at `prediction_error_rate` (0.15) and spoilt at
-`prediction_garble_rate` (0.1). No API key is needed; a new
+beats, LLM calls per beat, places visited, plans (steps followed, deferred
+by reason, completed, plans finished, completion rate) and predictions
+(share with a usable prediction, hit rate, mean surprise, calibration gap,
+lessons judged by predictions, extractions a surprise brought forward). The
+scripted prediction is right except at `prediction_error_rate` (0.15) and
+spoilt at `prediction_garble_rate` (0.1). No API key is needed; a new
 chain prompt without a marker in `scripted_llm.PROMPT_KINDS` fails loudly.
 
 ```bash
@@ -220,8 +222,8 @@ python run_eval.py --beats 48 --seeds 0 1 2 --json eval.json
 python run_eval.py --live --beats 4
 ```
 
-`tests/test_evaluation.py` guards the measured crediting baseline: raise it
-when a change improves the score, never lower it.
+`tests/test_evaluation.py` guards the measured crediting and plan baselines:
+raise them when a change improves the score, never lower them.
 
 ### Utility Commands
 

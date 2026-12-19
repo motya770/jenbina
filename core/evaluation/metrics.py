@@ -110,6 +110,40 @@ def goal_and_plan_metrics(records: Sequence[BeatRecord]) -> dict:
     }
 
 
+def plan_metrics(records: Sequence[BeatRecord]) -> dict:
+    """How she carries out her plans, from each beat's step evaluation.
+
+    ``followed`` is judged by structure when the step has it (what she did
+    matched the step), else by the decision's claim; ``false_follow_claims``
+    counts structured steps she said she followed and did not.
+    ``deferred_by_reason`` counts the steps she did not follow by the reason
+    she gave ("none" for no usable one); ``suspended`` those set aside for an
+    urgent need her needs confirmed. ``completion_rate`` is the share of the
+    plans that ended (finished, failed or replanned) that were finished.
+    """
+    evaluated = [r.plan_progress for r in records if r.kind == "beat" and r.plan_progress]
+    followed = [p for p in evaluated if p.get("followed")]
+    deferred = [p for p in evaluated if not p.get("followed")]
+    last = (records[-1].plans or {}) if records else {}
+    ended = sum(last.get(status, 0) for status in ("completed", "failed", "replanned"))
+    return {
+        "steps_evaluated": len(evaluated),
+        "structured_share": round(sum(1 for p in evaluated if p.get("structured")) / len(evaluated), 3)
+        if evaluated else 0.0,
+        "steps_followed": len(followed),
+        "follow_rate": round(len(followed) / len(evaluated), 3) if evaluated else 0.0,
+        "steps_completed": sum(1 for p in evaluated if p.get("result") == "step_completed"),
+        "steps_in_progress": sum(1 for p in evaluated if p.get("result") == "step_in_progress"),
+        "false_follow_claims": sum(1 for p in deferred if p.get("structured") and p.get("claim") == "follow"),
+        "deferred": len(deferred),
+        "deferred_by_reason": dict(sorted(Counter(p.get("reason") or "none" for p in deferred).items())),
+        "suspended": sum(1 for p in deferred if p.get("excused")),
+        "plans_finished": _events(records, "plan")["completed"],
+        "plans_ended": ended,
+        "completion_rate": round(last.get("completed", 0) / ended, 3) if ended else 0.0,
+    }
+
+
 def robustness_metrics(records: Sequence[BeatRecord]) -> dict:
     attempted = [r for r in records if r.kind in ATTEMPTED]
     totals = [sum(r.llm_calls.values()) for r in attempted]
@@ -185,6 +219,7 @@ class ReplayMetrics:
     movement: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
     predictions: dict = field(default_factory=dict)
+    plans: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -203,6 +238,7 @@ def compute_metrics(records: Sequence[BeatRecord]) -> ReplayMetrics:
         movement=movement_metrics(records),
         memory=memory_metrics(records),
         predictions=prediction_metrics(records),
+        plans=plan_metrics(records),
     )
 
 
@@ -221,7 +257,7 @@ def average(dicts: Sequence[dict]) -> dict:
     for key in keys:
         values = [d[key] for d in dicts if key in d and d[key] is not None]
         if values and all(isinstance(v, dict) for v in values):
-            if key in ("credited_keys", "llm_calls_per_beat_by_kind"):
+            if key in ("credited_keys", "llm_calls_per_beat_by_kind", "deferred_by_reason"):
                 names = sorted(set().union(*values))
                 values = [{k: d.get(k, 0) for k in names} for d in values]
             result[key] = average(values)
@@ -236,7 +272,7 @@ def format_table(metrics: dict) -> str:
 
     def walk(prefix: str, value: Any) -> None:
         if isinstance(value, dict) and prefix.split(".")[-1] not in (
-                "credited_keys", "lowest_by_level", "llm_calls_per_beat_by_kind"):
+                "credited_keys", "lowest_by_level", "llm_calls_per_beat_by_kind", "deferred_by_reason"):
             for key, inner in value.items():
                 walk(f"{prefix}.{key}" if prefix else key, inner)
         elif isinstance(value, dict):

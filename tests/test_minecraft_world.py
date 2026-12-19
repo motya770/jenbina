@@ -734,6 +734,22 @@ class TestRunnerInMinecraft(unittest.TestCase):
         offered = replan.call_args.kwargs["world_context"]["possible_actions"]
         self.assertIn("Chop wood from the trees nearby", offered)
         self.assertIn("Rest for a while", offered)
+        # A step may name only a key this scene offers, and no place.
+        self.assertIn("work_on_goals", replan.call_args.kwargs["categories"])
+        self.assertIn("rest", replan.call_args.kwargs["categories"])
+        self.assertNotIn("seek_love", replan.call_args.kwargs["categories"])
+        self.assertEqual(replan.call_args.kwargs["places"], ())
+
+    def test_a_plan_step_counts_only_what_the_bridge_says_happened(self):
+        from core.planning.planning_system import Plan, PlanStep
+        plan = Plan("Build a hut", 0, goal_horizon="short_term")
+        plan.steps = [PlanStep("Chop wood", "chop wood", "", status="active", action_category="work_on_goals")]
+        self.person.planning_system.plans = [plan]
+        self.bridge.result = {"ok": False, "summary": "The tree was too far.", "died": False,
+                              "observation": None}
+        result = self.run_beat()
+        self.assertEqual(result["plan_progress"]["result"], "step_in_progress")   # tried, not done
+        self.assertEqual(plan.current_step_index, 0)
 
     def test_a_beat_whose_host_has_stopped_does_nothing_in_the_world(self):
         from core.simulation_runner import BeatAbandoned
@@ -778,7 +794,7 @@ class TestRunnerInMinecraft(unittest.TestCase):
 
     def test_without_a_provider_the_runner_is_the_palo_alto_runner(self):
         del self.context["world_provider"]
-        self.world_chain.return_value = lambda person, world, recent_actions="": json.dumps(
+        self.world_chain.return_value = lambda person, world, recent_actions="", **k: json.dumps(
             {"list_of_descriptions": [], "list_of_actions": ["Walk to Coupa Cafe"]})
         self.decide.return_value = dict(ACTION)
         result = self.run_beat()

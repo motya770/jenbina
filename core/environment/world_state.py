@@ -302,7 +302,7 @@ def create_world_description_system(llm: BaseLLM) -> Callable:
             "mood_factors", "environment_description",
             "last_descriptions", "recent_actions",
             "hunger_satisfaction", "sleep_satisfaction",
-            "safety_satisfaction", "overall_satisfaction",
+            "safety_satisfaction", "overall_satisfaction", "intention",
         ],
         template="""You are a vivid world narrator describing the environment around a person living in Palo Alto, California.
 Describe ONLY the environment, surroundings, streets, and atmosphere. Omit the person's feelings and inner thoughts.
@@ -337,6 +337,9 @@ Hunger: {hunger_satisfaction:.1f}%  |  Sleep: {sleep_satisfaction:.1f}%  |  Safe
 === RECENT ACTIONS (most recent last) ===
 {recent_actions}
 
+=== WHAT SHE MEANS TO DO NEXT (the step of her plan) ===
+{intention}
+
 === PREVIOUS DESCRIPTIONS (maintain continuity) ===
 {last_descriptions}
 
@@ -361,6 +364,7 @@ Generate a rich, immersive description of the world. Respond in JSON with these 
   - Visiting specific named locations with brief reason why
   - Indoor vs outdoor options based on weather
   - Actions that address their current need levels (e.g. if hungry, suggest specific nearby restaurants)
+  - If what she means to do next is possible here and now, one action that carries it out (at its place, when it names one)
 
 "reasoning": Brief explanation of why these descriptions and actions fit the current moment.
 
@@ -369,7 +373,8 @@ Each action should mention a SPECIFIC location or activity, not generic suggesti
 """
     )
 
-    def get_world_description(person: Person, world: WorldState, recent_actions: str = "None yet.") -> str:
+    def get_world_description(person: Person, world: WorldState, recent_actions: str = "None yet.",
+                              intention: str = "Nothing in particular.") -> str:
         """
         Generate a coherent world description based on current state and person's needs.
         """
@@ -395,6 +400,7 @@ Each action should mention a SPECIFIC location or activity, not generic suggesti
                 sleep_satisfaction=sleep_satisfaction,
                 safety_satisfaction=safety_satisfaction,
                 overall_satisfaction=overall_satisfaction,
+                intention=intention or "Nothing in particular.",
             )
         )
 
