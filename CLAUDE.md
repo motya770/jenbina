@@ -24,6 +24,7 @@ jenbina/
 │   ├── emotions/                # Emotional state management and analysis
 │   ├── environment/             # World simulation, locations, dynamic events
 │   │   └── minecraft/           # A real world: bridge client, scene and action builder, world provider, her voice there (conversation.py), launcher for its processes
+│   ├── evaluation/              # Behaviour evaluation: labelled action cases and crediting scorer, scripted LLM, seeded replay of beats, metrics (run_eval.py)
 │   ├── goals/                   # Short/mid/long-term goal tracking
 │   ├── heartbeat/               # One shared being, owned by one process; no Streamlit imports
 │   │   ├── adoption.py          # One-time adoption of existing per-user state and history
@@ -77,6 +78,7 @@ jenbina/
 ├── pytest.ini                   # Pytest defaults: testpaths, tests/e2e excluded, 120 s timeout
 ├── run_app.py                   # Launcher script
 ├── run_heartbeat.py             # Standalone heartbeat host (alternative to the app process)
+├── run_eval.py                  # Behaviour evaluation: crediting accuracy and a replay table
 ├── run_jenbina.py               # Alternative launcher
 ├── clear_chromadb.py            # Utility: delete every ChromaDB collection
 ├── clear_memory.py              # Utility: empty the conversation memory collection
@@ -183,6 +185,32 @@ python -m pytest tests/test_maslow_needs.py -v
 # Run LangChain integration tests (requires LLM access)
 python tests/run_chain_tests.py
 ```
+
+### Evaluating her behaviour
+
+`run_eval.py` measures behaviour, not just that code runs, so a change to her
+mind can be compared before and after. Part A scores how chosen actions are
+credited (`match_action_key` and `_detect_location_from_action`) on the
+labelled sentences in `core/evaluation/action_cases.py`. Part B replays steps
+of simulated time through the host's rhythm with `ScriptedLLM`, a seeded
+double that recognises each prompt by a marker, and prints metrics: action
+variety and crediting, needs, goals, plans, lessons, held-back and failed
+beats, LLM calls per beat and places visited. No API key is needed; a new
+chain prompt without a marker in `scripted_llm.PROMPT_KINDS` fails loudly.
+
+```bash
+# 96 steps of 15 minutes (one day), seed 0
+python run_eval.py
+
+# Average several seeds and keep the numbers
+python run_eval.py --beats 48 --seeds 0 1 2 --json eval.json
+
+# The real LLMs from core/connect.py (needs OPENAI_API_KEY; about ten paid calls a beat)
+python run_eval.py --live --beats 4
+```
+
+`tests/test_evaluation.py` guards the measured crediting baseline: raise it
+when a change improves the score, never lower it.
 
 ### Utility Commands
 
