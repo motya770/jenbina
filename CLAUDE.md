@@ -216,6 +216,10 @@ Copy `.env.example` to `.env` and configure:
 | `FIREBASE_API_KEY` | Firebase authentication |
 | `FIREBASE_AUTH_DOMAIN` | Firebase auth domain |
 | `FIREBASE_PROJECT_ID` | Firebase project ID |
+| `JENBINA_COOKIE_KEY` | Signs the login cookie; at least 32 random characters (unset: a per-process random key, so sign-ins do not survive a restart) |
+| `JENBINA_ALLOWED_EMAILS` | Comma-separated, case-insensitive Google accounts that may sign in (default: empty, everyone) |
+| `JENBINA_MAX_MESSAGE_CHARS` | Longest chat message accepted; longer ones are refused before any LLM call (default: `4000`) |
+| `JENBINA_MAX_MESSAGES_PER_USER_PER_DAY` | Messages one account may send in 24 hours, the admin exempt (default: `200`; `0` means unlimited) |
 | `JENBINA_BEAT_MINUTES` | Minutes between awake beats (default: `15`) |
 | `JENBINA_MAX_BEATS_PER_DAY` | Daily cap on awake beat attempts, including manual steps (default: `80`) |
 | `JENBINA_LLM_TIMEOUT_SECONDS` | Timeout for each LLM call in seconds (default: `60`, with one retry) |

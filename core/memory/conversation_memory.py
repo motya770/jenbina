@@ -223,10 +223,6 @@ class ChromaMemoryManager:
             if not sender_name:
                 raise ValueError("Sender name is required")
 
-            # DEBUG: Print the exact parameters being used
-            print(
-                f"🔍 STORE DEBUG: person_name='{person_name}', sender='{sender_name}', receiver='{receiver_name}', message_type='{message_type}', content='{message_content[:30]}...'")
-
             # Prepare metadata - ensure all values are serializable
             doc_metadata = {
                 "sender_name": sender_name,
@@ -245,9 +241,6 @@ class ChromaMemoryManager:
                         # Convert complex objects to strings
                         doc_metadata[key] = str(value)[:500]  # Truncate if too long
 
-            # DEBUG: Print the final metadata being stored
-            print(f"🔍 STORE DEBUG: Final doc_metadata['sender_name']='{doc_metadata['sender_name']}'")
-
             # Add to Chroma collection
             self.collection.add(
                 embeddings=[embedding],
@@ -256,7 +249,7 @@ class ChromaMemoryManager:
                 ids=[embedding_id]
             )
 
-            print(f"Stored conversation for {person_name}: {message_content[:50]}...")
+            print(f"Stored {message_type} ({len(message_content)} chars) as {embedding_id}")
             return embedding_id
 
         except Exception as e:
@@ -266,24 +259,12 @@ class ChromaMemoryManager:
             return None
 
     def debug_collection_contents(self, person_name: str = None):
-        """Debug method to inspect what's actually in the collection"""
+        """Print document counts (never content, senders or receivers)."""
         try:
-            print(f"🔍 DEBUG: Inspecting collection contents...")
-
-            # Get all documents without any filter first
             all_results = self.collection.get()
-            print(f"🔍 DEBUG: Total documents in collection: {len(all_results['documents'])}")
+            print(f"Memory collection holds {len(all_results['documents'])} documents")
 
-            # Show all documents
-            for i, (doc, metadata) in enumerate(zip(all_results['documents'], all_results['metadatas'])):
-                sender = metadata.get('sender_name', 'Unknown') if metadata else 'Unknown'
-                receiver = metadata.get('receiver_name', 'Unknown') if metadata else 'Unknown'
-                msg_type = metadata.get('message_type', 'Unknown') if metadata else 'Unknown'
-                timestamp = metadata.get('timestamp', 'Unknown') if metadata else 'Unknown'
-                print(
-                    f"🔍 DEBUG: Doc {i}: Sender={sender}->Receiver={receiver}, Type={msg_type}, Time={timestamp}, Content={doc[:50]}...")
-
-            # If person_name specified, show filtered results
+            # If person_name specified, count that person's documents too
             if person_name:
                 # Filter by sender_name or receiver_name containing the person_name
                 filtered_results = self.collection.get(
@@ -294,14 +275,7 @@ class ChromaMemoryManager:
                         ]
                     }
                 )
-                print(f"🔍 DEBUG: Documents involving {person_name}: {len(filtered_results['documents'])}")
-                for i, (doc, metadata) in enumerate(zip(filtered_results['documents'], filtered_results['metadatas'])):
-                    sender = metadata.get('sender_name', 'Unknown') if metadata else 'Unknown'
-                    receiver = metadata.get('receiver_name', 'Unknown') if metadata else 'Unknown'
-                    msg_type = metadata.get('message_type', 'Unknown') if metadata else 'Unknown'
-                    timestamp = metadata.get('timestamp', 'Unknown') if metadata else 'Unknown'
-                    print(
-                        f"🔍 DEBUG: Filtered Doc {i}: Sender={sender}->Receiver={receiver}, Type={msg_type}, Time={timestamp}, Content={doc[:50]}...")
+                print(f"Of which {len(filtered_results['documents'])} involve the given person")
 
         except Exception as e:
             print(f"Error debugging collection: {e}")
@@ -322,22 +296,7 @@ class ChromaMemoryManager:
             List of recent context documents with parsed BasicNeeds
         """
         try:
-            # Debug: First let's see what's in the collection
-            self.debug_collection_contents(person_name)
-
             # Get recent documents for this person (no semantic search, just chronological)
-            # First, let's see how many documents exist for this person
-            all_results = self.collection.get(
-                where={
-                    "$or": [
-                        {"sender_name": person_name},
-                        {"receiver_name": person_name}
-                    ]
-                }
-            )
-            print(f"🔍 Debug: Total documents involving {person_name}: {len(all_results['documents'])}")
-
-            # Now get the recent ones with a higher limit
             results = self.collection.get(
                 where={
                     "$or": [
@@ -348,14 +307,10 @@ class ChromaMemoryManager:
                 limit=top_k * 5  # Increase limit to make sure we get enough
             )
 
-            print(f"🔍 Debug: Found {len(results['documents'])} total documents for {person_name}")
-
             # Format and sort results by timestamp
             recent_context = []
             for i, (doc, metadata) in enumerate(zip(results['documents'], results['metadatas'])):
                 if metadata:
-                    print(f"🔍 Debug: Document {i}: {doc[:50]}... | Timestamp: {metadata.get('timestamp', 'N/A')}")
-
                     # Parse BasicNeeds JSON if present
                     if "basic_needs_json" in metadata:
                         metadata["basic_needs"] = parse_basic_needs_from_json(metadata["basic_needs_json"])
@@ -366,15 +321,13 @@ class ChromaMemoryManager:
                         "relevance_score": 1.0  # All recent messages are equally relevant
                     })
 
-            print(f"🔍 Debug: Processed {len(recent_context)} documents")
-
             # Sort by timestamp (most recent first) and take top_k
             recent_context.sort(
                 key=lambda x: x["metadata"]["timestamp"],
                 reverse=True
             )
 
-            print(f"Retrieved {len(recent_context[:top_k])} recent contexts for {person_name}")
+            print(f"Retrieved {len(recent_context[:top_k])} recent contexts")
             return recent_context[:top_k]
 
         except Exception as e:
@@ -684,12 +637,18 @@ class ChromaMemoryManager:
             print(f"Error getting memory stats: {e}")
             return {"error": str(e)}
 
-    def clear_memory(self, person_name: str = None):
+    # Chroma refuses very large delete batches; stay well under its limit.
+    _DELETE_BATCH = 1000
+
+    def clear_memory(self, person_name: str = None) -> bool:
         """
         Clear memory for a specific person or all memory
 
         Args:
             person_name: If provided, clear only this person's memory
+
+        Returns:
+            True when every matching document was deleted, False on failure.
         """
         try:
             if person_name:
@@ -702,15 +661,16 @@ class ChromaMemoryManager:
                         ]
                     }
                 )
-
-                # Delete by IDs
-                if results['ids']:
-                    self.collection.delete(ids=results['ids'])
-                    print(f"Cleared memory for {person_name}")
             else:
-                # Clear all memory
-                self.collection.delete(where={})
-                print("Cleared all memory")
+                results = self.collection.get()
+            ids = list(results.get("ids") or [])
+
+            # Delete by IDs (an empty ``where`` is rejected by Chroma)
+            for start in range(0, len(ids), self._DELETE_BATCH):
+                self.collection.delete(ids=ids[start:start + self._DELETE_BATCH])
+            print(f"Cleared {len(ids)} memory documents")
+            return True
 
         except Exception as e:
-            print(f"Error clearing memory: {e}") 
+            print(f"Error clearing memory: {type(e).__name__}: {e}")
+            return False

@@ -2,6 +2,7 @@ import json
 from langchain.schema import HumanMessage, SystemMessage
 from ..memory.conversation_memory import ChromaMemoryManager
 from .guardrails import (
+    BLOCKED_MESSAGE_TYPE,
     check_injection,
     build_system_message,
     make_refusal_response,
@@ -273,11 +274,12 @@ def handle_chat_interaction(
                 "social_strategy": "deflect",
                 "social_context": None,
                 "curiosity_context": None,
+                "blocked": True,
             }
 
         # Store user message in Chroma (only after passing the injection guard)
         if memory_manager:
-            print(f"🔵 Storing user message in memory: {user_input[:50]}...")
+            print(f"Storing user message in memory ({len(user_input)} chars)")
 
             # Create metadata with JSON-serialized BasicNeeds
             metadata = create_metadata_from_person_state(person_state, world_description)
@@ -287,7 +289,7 @@ def handle_chat_interaction(
                 message_type="user_message",
                 metadata=metadata
             )
-            print(f"✅ Stored with embedding ID: {embedding_id}")
+            print(f"Stored with embedding ID: {embedding_id}")
         else:
             print("❌ No memory manager available for storing user message")
 
@@ -295,7 +297,7 @@ def handle_chat_interaction(
         relevant_context = ""
         relevant_context_docs = []
         if memory_manager:
-            print(f"Retrieving relevant context for message: {user_input[:50]}...")
+            print("Retrieving relevant context for the message")
             relevant_context_docs = memory_manager.retrieve_relevant_context(
                 person_name=chroma_person,
                 current_message=user_input,
@@ -308,7 +310,6 @@ def handle_chat_interaction(
                     f"Recent message: {doc['content']}"
                     for doc in relevant_context_docs
                 ])
-                print(f"Context being used: {relevant_context[:200]}...")
             else:
                 print("No recent context found")
         else:
@@ -454,7 +455,9 @@ def handle_chat_interaction(
                 if person.insight_system.should_generate_insight(message_count, person_key=conversation_partner_name):
                     recent = []
                     if conv:
-                        for msg in conv.messages[-10:]:
+                        accepted = [m for m in conv.messages
+                                    if getattr(m, "message_type", "text") != BLOCKED_MESSAGE_TYPE]
+                        for msg in accepted[-10:]:
                             recent.append({
                                 "sender": "user" if msg.sender != "person" else "Jenbina",
                                 "content": msg.content,
@@ -512,7 +515,7 @@ Keep the response natural and in-character. Consider your current needs and how 
         
         # Store Jenbina's response in Chroma
         if memory_manager:
-            print(f"🔵 Storing Jenbina response in memory: {response.content[:50]}...")
+            print(f"Storing Jenbina response in memory ({len(response.content)} chars)")
             
             # Create metadata with JSON-serialized BasicNeeds
             metadata = create_metadata_from_person_state(person_state, world_description, action_decision)
@@ -523,7 +526,7 @@ Keep the response natural and in-character. Consider your current needs and how 
                 message_type="jenbina_response",
                 metadata=metadata
             )
-            print(f"✅ Stored Jenbina response with embedding ID: {embedding_id}")
+            print(f"Stored Jenbina response with embedding ID: {embedding_id}")
         else:
             print("❌ No memory manager available for storing Jenbina response")
         
@@ -556,8 +559,10 @@ def generate_return_greeting(person, llm, gap_hours: float, display_name: str) -
 
     last_topic = ""
     conv = person.conversations.get(display_name)
-    if conv and conv.messages:
-        last_msgs = conv.messages[-3:]
+    accepted = [m for m in (conv.messages if conv else [])
+                if getattr(m, "message_type", "text") != BLOCKED_MESSAGE_TYPE]
+    if accepted:
+        last_msgs = accepted[-3:]
         last_topic = " | ".join(m.content[:80] for m in last_msgs)
 
     dossier_hint = ""

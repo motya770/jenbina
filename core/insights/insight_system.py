@@ -111,19 +111,19 @@ class InsightSystem:
             first_message=first_message,
         )
 
-        print(f"[insight:first-impression] Dossier: {dossier_str}")
-        print(f"[insight:first-impression] First message: {first_message}")
+        print(f"[insight:first-impression] dossier_fields={len(dossier or {})} "
+              f"first_message_chars={len(first_message or '')}")
 
         try:
             response = self.llm.invoke([HumanMessage(content=prompt)])
             insight = response.content.strip()
-            print(f"[insight:first-impression] Generated: {insight}")
+            print(f"[insight:first-impression] generated {len(insight)} chars")
             if insight:
                 state["first_impression_delivered"] = True
                 return insight
             return None
         except Exception as e:
-            print(f"[insight:first-impression] Generation failed: {e}")
+            print(f"[insight:first-impression] Generation failed: {type(e).__name__}")
             return None
 
     def should_generate_insight(
@@ -187,20 +187,19 @@ class InsightSystem:
             self_narrative=self_narrative or "I am Jenbina, still discovering who I am.",
         )
 
-        print(f"[insight] Dossier: {dossier_str}")
-        print(f"[insight] Conversation: {conversation_str}")
-        print(f"[insight] Emotions: {emotions_str}")
+        print(f"[insight] dossier_fields={len(dossier or {})} "
+              f"recent_messages={len(recent_messages or [])}")
 
         try:
             response = self.llm.invoke([HumanMessage(content=prompt)])
             insight = response.content.strip()
-            print(f"[insight] Generated: {insight}")
+            print(f"[insight] generated {len(insight)} chars")
             if insight:
                 state["count"] += 1
                 return insight
             return None
         except Exception as e:
-            print(f"[insight] Generation failed: {e}")
+            print(f"[insight] Generation failed: {type(e).__name__}")
             return None
 
     def to_dict(self) -> Dict[str, Any]:
