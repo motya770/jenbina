@@ -1,6 +1,8 @@
 """Sidebar UI components for Jenbina app"""
 import streamlit as st
 
+from core.ui.admin import is_admin
+
 
 def render_environment_sidebar(environment_simulator):
     """Render the environment information in the sidebar"""
@@ -82,13 +84,17 @@ def render_location_recommendations(environment_simulator):
 
 
 def render_debug_controls(memory_manager):
-    """Render debug controls in sidebar"""
+    """Render debug controls (admin only: the memory is shared by everyone)."""
+    if not is_admin():
+        return
     st.subheader("🔧 Debug Controls")
-    
+
     # Memory operations
     if st.button("🗑️ Clear All Memory"):
-        memory_manager.clear_memory()
-        st.success("Memory cleared!")
+        if memory_manager.clear_memory():
+            st.success("Memory cleared!")
+        else:
+            st.error("Clearing the memory failed. Nothing was reported as cleared; see the console log.")
     
     if st.button("📊 Refresh Memory Stats"):
         st.rerun()

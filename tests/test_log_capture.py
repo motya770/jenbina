@@ -4,18 +4,19 @@ import unittest
 from unittest.mock import MagicMock
 from io import StringIO
 
-from core.log_capture import StreamCapture, _global_logs, install_capture
+from core.log_capture import MAX_LOG_ENTRIES, StreamCapture, _global_logs, install_capture, snapshot
 
 
 class TestStreamCapture(unittest.TestCase):
     """Tests for the StreamCapture tee-style stream wrapper."""
 
     def setUp(self):
-        # Snapshot the length so we can detect new entries added by our tests
-        self._log_start = len(_global_logs)
+        # Start from an empty buffer so new entries are easy to find
+        _global_logs.clear()
+        self._log_start = 0
 
     def _new_logs(self):
-        return _global_logs[self._log_start:]
+        return list(_global_logs)[self._log_start:]
 
     # ------------------------------------------------------------------
     # Basic write behaviour (lines 19-26)
@@ -107,6 +108,27 @@ class TestStreamCapture(unittest.TestCase):
         new = self._new_logs()
         ts = new[-1]["timestamp"]
         self.assertRegex(ts, r"\d{2}:\d{2}:\d{2}\.\d{3}")
+
+
+class TestBoundedBuffer(unittest.TestCase):
+    def setUp(self):
+        _global_logs.clear()
+
+    def test_only_the_newest_lines_are_kept(self):
+        capture = StreamCapture(StringIO(), "stdout")
+        for i in range(MAX_LOG_ENTRIES + 5):
+            capture.write(f"line {i}")
+        logs = snapshot()
+        self.assertEqual(len(logs), MAX_LOG_ENTRIES)
+        self.assertEqual(logs[0]["message"], "line 5")
+        self.assertEqual(logs[-1]["message"], f"line {MAX_LOG_ENTRIES + 4}")
+
+    def test_snapshot_is_a_copy(self):
+        StreamCapture(StringIO(), "stdout").write("one")
+        logs = snapshot()
+        StreamCapture(StringIO(), "stdout").write("two")
+        self.assertEqual([e["message"] for e in logs], ["one"])
+        self.assertIsInstance(logs, list)
 
 
 class TestInstallCapture(unittest.TestCase):
