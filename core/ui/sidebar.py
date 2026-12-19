@@ -102,8 +102,11 @@ def render_debug_controls(memory_manager):
     if st.button("🔄 Refresh Environment"):
         st.rerun()
     
-    # Show current memory path
+    # Show current memory path and whether memories survive a restart
     st.write(f"**Memory Path:** `{memory_manager.vector_store_path}`")
+    status = getattr(memory_manager, "status", None)
+    if isinstance(status, str):
+        st.write(f"**Memory Status:** `{status}` ({memory_manager.status_reason})")
     
     # Show embedding model
     st.write(f"**Embedding Model:** `{memory_manager.embeddings.model}`")
