@@ -291,6 +291,27 @@ class TestAWellFedDay(unittest.TestCase):
         self.assertEqual(new.body_state_line(), "")
 
 
+class TestNapCredit(unittest.TestCase):
+    def test_a_nap_is_worth_one_beat_of_real_sleep(self):
+        from core.heartbeat.rhythm import RhythmConfig
+        from core.needs.maslow_decision_chain import create_maslow_action_executor, nap_sleep_credit
+        config = RhythmConfig()
+        per_beat = config.sleep_recovery_per_hour * config.beat_interval.total_seconds() / 3600
+        self.assertAlmostEqual(nap_sleep_credit(), per_beat)
+        self.assertAlmostEqual(nap_sleep_credit(config), per_beat)
+        for action in ("sleep", "rest"):
+            needs = fresh()
+            needs.needs["sleep"].satisfaction = 40.0
+            result = create_maslow_action_executor(needs, config)(action)
+            self.assertAlmostEqual(result["satisfied_needs"]["sleep"], per_beat)
+
+    def test_the_credit_follows_the_configured_beat(self):
+        from core.heartbeat.rhythm import RhythmConfig
+        from core.needs.maslow_decision_chain import nap_sleep_credit
+        hourly = RhythmConfig(beat_interval=timedelta(hours=1))
+        self.assertAlmostEqual(nap_sleep_credit(hourly), hourly.sleep_recovery_per_hour)
+
+
 class TestANeglectedDay(unittest.TestCase):
     def test_a_day_without_food_or_sleep_leaves_her_low_not_at_the_floor(self):
         needs = fresh()

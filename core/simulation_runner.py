@@ -648,7 +648,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     emotions_at_action = person.get_emotions_snapshot()
     satisfaction_at_action = person.maslow_needs.get_overall_satisfaction()
 
-    action_executor = create_maslow_action_executor(person.maslow_needs)
+    action_executor = create_maslow_action_executor(person.maslow_needs, context.get("sleep_config"))
     outcome = None
     matched_action = None
     fell_asleep = False

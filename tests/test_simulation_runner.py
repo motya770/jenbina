@@ -174,7 +174,10 @@ class TestActionKeywordMatch(unittest.TestCase):
                 patch("core.simulation_runner.get_llm", return_value=MagicMock()), \
                 patch("core.simulation_runner.match_action_key", return_value="sleep"):
             hr.run_single_iteration_headless(person, MagicMock(), meta, 0, context)
-        self.assertGreater(person.maslow_needs.needs["sleep"].satisfaction, 60.0)
+        # Without the host's sleep path a nap is credited one beat of real sleep.
+        from core.needs.maslow_decision_chain import nap_sleep_credit
+        self.assertAlmostEqual(person.maslow_needs.needs["sleep"].satisfaction,
+                               10.0 + nap_sleep_credit(), delta=0.5)
 
 
 class HeadlessFixture(unittest.TestCase):
