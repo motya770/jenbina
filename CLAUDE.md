@@ -256,7 +256,7 @@ GitHub Actions workflows (`.github/workflows/`):
 
 | Workflow | Trigger | What it does |
 |----------|---------|-------------|
-| `run-tests.yml` | PR to main/master/develop | Unit tests with coverage (Python 3.10, pytest) |
+| `run-tests.yml` | PR to main/master/develop | Unit tests with coverage (Python 3.10 and 3.13, pytest; coverage reported from 3.10) |
 | `test-suite.yml` | Manual / scheduled | Full test suite execution |
 | `e2e-tests.yml` | Manual / scheduled | End-to-end tests with Playwright |
 | `feedback-loop-test.yml` | Manual / scheduled | Feedback loop testing |

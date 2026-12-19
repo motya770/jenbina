@@ -18,7 +18,7 @@ jobs:
     
     strategy:
       matrix:
-        python-version: ["3.10"]
+        python-version: ["3.10", "3.13"]
     
     steps:
     - name: Checkout code
@@ -60,10 +60,12 @@ jobs:
           | tee pytest-coverage.txt
 
     - name: Show coverage summary
+      if: matrix.python-version == '3.10'
       run: |
         python -m coverage report --format=markdown >> $GITHUB_STEP_SUMMARY
 
     - name: Pytest coverage comment
+      if: matrix.python-version == '3.10'
       uses: MishaKav/pytest-coverage-comment@main
       with:
         pytest-coverage-path: ./pytest-coverage.txt
@@ -80,6 +82,7 @@ jobs:
         report-only-changed-files: true
 
     - name: Upload coverage to Codecov
+      if: matrix.python-version == '3.10'
       uses: codecov/codecov-action@v3
       with:
         file: ./coverage.xml
