@@ -131,6 +131,8 @@ The core motivation engine. Jenbina progresses through five levels of needs, eac
 
 Needs decay over time and drive action selection — Jenbina prioritizes what she needs most.
 
+Going without has real consequences. Once food, drink, sleep or shelter has been critical for more than two hours, her health drains faster the longer it lasts, and slowly comes back once nothing is critical; it never falls below a small floor, so she grows very weak but does not die. While her health is critical, her social, esteem and growth needs barely grow, and after two hours with no sleep left at all she collapses into sleep at any hour. Her decisions are told plainly when her body is in trouble, and each consequence appears on her timeline when it begins and ends.
+
 ### Hybrid Memory System
 Three databases working together to mirror how human memory works:
 
@@ -339,7 +341,6 @@ The concept draws from electronic Tamagotchi toys of the 1990s — but instead o
 ## Future Directions
 
 - Autobiographical memory of her own life, and memory consolidation during sleep
-- Real stakes: consequences when her needs go unmet
 - More beings like her in her world, and things to do together with the ones who live there
 - Integrating multiple LLMs with different specializations into a unified system
 - Dynamic learning system that adds new actions and needs over time
