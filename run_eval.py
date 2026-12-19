@@ -66,16 +66,22 @@ def main(argv: list[str] | None = None) -> int:
 
     seeds = args.seeds or [args.seed]
     runs = []
+    recall_seconds = []
     for seed in seeds:
         llm = live_llm() if args.live else None
         result = replay(args.beats, seed, args.minutes, llm=llm, sleep=not args.no_sleep)
         runs.append({"seed": seed, "metrics": compute_metrics(result.records).to_dict()})
+        recall_seconds += result.recall_seconds
     summary = runs[0]["metrics"] if len(runs) == 1 else average([run["metrics"] for run in runs])
 
     label = f"seed {seeds[0]}" if len(seeds) == 1 else f"average of seeds {', '.join(map(str, seeds))}"
     print(f"\nPart B: replay of {args.beats} steps of {args.minutes} min, {label}"
           f"{' (live LLM)' if args.live else ''}")
     print(format_table(summary))
+    if recall_seconds:
+        # Wall-clock time, so kept out of the metrics a seed must reproduce.
+        print(f"recall time per beat: mean {1000 * sum(recall_seconds) / len(recall_seconds):.1f} ms, "
+              f"max {1000 * max(recall_seconds):.1f} ms")
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:

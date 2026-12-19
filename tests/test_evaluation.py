@@ -146,6 +146,8 @@ class TestScriptedLLM(unittest.TestCase):
         }
         for kind, template in expected.items():
             self.assertEqual(classify(template.template), kind)
+        from core.memory.autobiography import CONSOLIDATION_PROMPT
+        self.assertEqual(classify(CONSOLIDATION_PROMPT), "consolidate")
         for template in (voice.DELIBERATION_PROMPT, voice.RUMINATION_PROMPT, voice.WORRY_PROMPT,
                          voice.DAYDREAM_PROMPT):
             self.assertEqual(classify(template.template), "monologue")
@@ -289,6 +291,22 @@ class TestReplay(unittest.TestCase):
         self.assertGreaterEqual(metrics["goals_and_plans"]["goals_advanced"], 5)
         self.assertGreaterEqual(metrics["goals_and_plans"]["goals_completed"], 1)
 
+    def test_she_remembers_and_looks_back_once_a_night(self):
+        for sleep in (True, False):
+            with self.subTest(sleep=sleep):
+                result = replay(48, seed=0, minutes_per_beat=60, sleep=sleep)
+                memory = compute_metrics(result.records).memory
+                # Two simulated days: one summary each, at night or at the day boundary.
+                self.assertEqual(memory["summary_days"], ["2026-11-16", "2026-11-17"])
+                self.assertEqual(memory["look_back_calls"], 2)
+                self.assertGreater(memory["episodes_available"], 100)
+                self.assertGreaterEqual(memory["recall_share"], 0.9)
+                self.assertGreaterEqual(memory["recalled_per_beat_mean"], 4)
+                beats = [r for r in result.records if r.kind == "beat"]
+                self.assertTrue(all("consolidate" not in r.llm_calls for r in beats))   # none in a beat
+                self.assertEqual(len(result.recall_seconds), len(beats))
+                self.assertLess(max(result.recall_seconds), 0.5)
+
     def test_metrics_of_a_replay(self):
         metrics = compute_metrics(self.first.records).to_dict()
         self.assertEqual(metrics["beats"], 12)
@@ -357,6 +375,18 @@ class TestMetricFunctions(unittest.TestCase):
         self.assertEqual(metrics.robustness["llm_calls_per_beat_by_kind"], {"decide": 0.67, "goals": 0.67, "world": 1.0})
         self.assertEqual(metrics.movement["places_visited"], 2)
         self.assertEqual((metrics.steps, metrics.beats, metrics.sleep_steps), (3, 3, 0))
+
+    def test_memory(self):
+        records = [
+            record(0, recalled=0, episodes_available=4),
+            record(1, recalled=5, episodes_available=9),
+            record(2, kind="sleep", day_summary="2026-11-16", look_back_calls=1, episodes_available=10),
+            record(3, recalled=4, episodes_available=12),
+        ]
+        self.assertEqual(compute_metrics(records).memory, {
+            "episodes_available": 12, "day_summaries_written": 1, "summary_days": ["2026-11-16"],
+            "recall_share": 0.667, "recalled_per_beat_mean": 3.0, "look_back_calls": 1,
+        })
 
     def test_empty_records_and_helpers(self):
         metrics = compute_metrics([]).to_dict()
