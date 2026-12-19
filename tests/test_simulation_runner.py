@@ -584,3 +584,80 @@ class TestHeadlessProactive(HeadlessFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestResolveConsequences(unittest.TestCase):
+    """The decision's own fields decide; the sentence is read only as a fallback."""
+
+    def resolve(self, **fields):
+        from core.simulation_runner import resolve_consequences
+        return resolve_consequences({"chosen_action": "Read a book at home", **fields})
+
+    def test_valid_fields_win_over_the_sentence(self):
+        result = self.resolve(action_category=" Learn_New_Things ", destination="  jenbina's house ")
+        self.assertEqual((result.action_key, result.destination), ("learn_new_things", "Jenbina's House"))
+        self.assertFalse(result.key_from_text or result.destination_from_text)
+        self.assertEqual(self.resolve(destination="Jenbina\u2019s House").destination, "Jenbina's House")
+
+    def test_none_and_null_are_answers(self):
+        for value in ("none", "NONE", None):
+            result = self.resolve(action_category=value, destination=value)
+            self.assertEqual((result.action_key, result.destination), (None, None), value)
+            self.assertFalse(result.key_from_text or result.destination_from_text)
+        self.assertIsNone(self.resolve(destination="null").destination)
+
+    def test_absent_or_invalid_fields_fall_back_to_the_sentence(self):
+        for fields in ({}, {"action_category": "reading", "destination": "the library"},
+                       {"action_category": 3, "destination": ["Coupa Cafe"]}):
+            result = self.resolve(**fields)
+            self.assertEqual(result.action_key, "find_shelter", fields)       # the keyword table's guess
+            self.assertEqual(result.destination, "Jenbina's House", fields)
+            self.assertTrue(result.key_from_text and result.destination_from_text)
+
+    def test_each_field_falls_back_on_its_own(self):
+        result = self.resolve(action_category="be_creative", destination="Atlantis")
+        self.assertEqual((result.action_key, result.destination), ("be_creative", "Jenbina's House"))
+        self.assertEqual((result.key_from_text, result.destination_from_text), (False, True))
+
+    def test_single_resolvers_and_odd_input(self):
+        from core.simulation_runner import resolve_action_key, resolve_destination, resolve_consequences
+        decision = {"chosen_action": "Walk to Coupa Cafe", "action_category": "socialize"}
+        self.assertEqual(resolve_action_key(decision), "socialize")
+        self.assertEqual(resolve_destination(decision), "Coupa Cafe")
+        self.assertIsNone(resolve_consequences({}).action_key)
+        self.assertEqual(resolve_consequences("Eat soup").action_key, "eat")
+
+    def test_rooms_of_her_house_bring_her_home(self):
+        from core.simulation_runner import _detect_location_from_action
+        for text in ("Tidy the living room", "Sit on the porch", "Clean the kitchen"):
+            self.assertEqual(_detect_location_from_action(text), "Jenbina's House", text)
+
+
+class TestStructuredDecisionInTheBeat(HeadlessFixture):
+    def test_the_fields_credit_move_and_reach_the_experience(self):
+        self.action.return_value = dict(
+            ACTION, action_category="be_creative", destination="Filoli Gardens",
+            plan_step="defer", goal_ids=["g-abc123"], lesson_ids=[], confidence=0.7,
+        )
+        with patch("builtins.print") as echo:
+            result = self.run_iteration()
+        self.assertEqual(result["matched_action"], "be_creative")
+        self.assertEqual(self.context["jenbina_location"], "Filoli Gardens")
+        experience = self.person.learning_system.experiences[-1]
+        self.assertEqual((experience.goal_ids, experience.plan_step, experience.lesson_ids),
+                         (["g-abc123"], "defer", []))
+        printed = " ".join(str(c.args[0]) for c in echo.call_args_list if c.args)
+        self.assertNotIn("No usable", printed)
+        self.assertEqual(self.action.call_args.kwargs["destinations"], None)
+
+    def test_a_missing_field_is_logged_and_the_sentence_is_read(self):
+        with patch("builtins.print") as echo:
+            result = self.run_iteration()       # ACTION has no structured fields
+        from core.simulation_runner import match_action_key
+        self.assertEqual(result["matched_action"], match_action_key(ACTION["chosen_action"]))
+        self.assertEqual(self.context["jenbina_location"], "Coupa Cafe")
+        printed = " ".join(str(c.args[0]) for c in echo.call_args_list if c.args)
+        self.assertIn("No usable action_category", printed)
+        self.assertIn("No usable destination", printed)
+        experience = self.person.learning_system.experiences[-1]
+        self.assertEqual((experience.goal_ids, experience.plan_step, experience.lesson_ids), (None, None, None))

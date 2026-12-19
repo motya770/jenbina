@@ -10,17 +10,18 @@ import time
 import json
 import re
 from contextlib import nullcontext
+from dataclasses import dataclass
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
-from core.needs.maslow_decision_chain import create_maslow_action_executor
+from core.needs.maslow_decision_chain import ACTION_KEYS, create_maslow_action_executor
 from core.cognition.asimov_check_chain import create_asimov_check_system
 from core.environment.world_state import (
     create_world_description_system,
     create_comprehensive_world_state,
     get_world_state_summary,
 )
-from core.environment.location_system import PaloAltoLocationSystem
+from core.environment.location_system import PaloAltoLocationSystem, known_location_names
 from core.cognition.enhanced_action_decision_chain import create_meta_cognitive_action_chain
 from core.emotions.emotion_analysis_chain import analyze_emotion_impact
 from core.interaction.chat_handler import generate_proactive_message, history_context
@@ -166,6 +167,11 @@ def _detect_location_from_action(chosen_action: str) -> str | None:
         "go back home": "Jenbina's House",
         "return home": "Jenbina's House",
         "head home": "Jenbina's House",
+        # rooms of her house
+        "living room": "Jenbina's House",
+        "kitchen": "Jenbina's House",
+        "porch": "Jenbina's House",
+        "backyard": "Jenbina's House",
         "coupa": "Coupa Cafe",
         "baylands": "Baylands Nature Preserve",
         "stanford campus": "Stanford University",
@@ -327,6 +333,90 @@ def match_action_key(action_text):
         if pattern.search(text):
             return action_key
     return None
+
+
+# The answers a decision may give for what it means, checked against the
+# closed sets: the executor's action keys and the described world's places.
+_NO_CATEGORY = "none"
+_NO_PLACE = ("none", "null")
+
+
+def _canonical(value: str) -> str:
+    return " ".join(value.replace("\u2019", "'").split()).lower()
+
+
+def _structured_key(decision: dict):
+    """``(True, key or None)`` when ``action_category`` is a valid answer, else ``(False, None)``."""
+    if "action_category" not in decision:
+        return False, None
+    value = decision["action_category"]
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    value = _canonical(value)
+    if value == _NO_CATEGORY:
+        return True, None
+    return (True, value) if value in ACTION_KEYS else (False, None)
+
+
+def _structured_destination(decision: dict):
+    """``(True, place or None)`` when ``destination`` is a valid answer, else ``(False, None)``."""
+    if "destination" not in decision:
+        return False, None
+    value = decision["destination"]
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    value = _canonical(value)
+    if value in _NO_PLACE:
+        return True, None
+    places = {_canonical(name): name for name in known_location_names()}
+    return (True, places[value]) if value in places else (False, None)
+
+
+@dataclass(frozen=True)
+class Consequences:
+    """What a decision in the described world does: the need-satisfaction
+    key to credit and where she ends up, and whether either was guessed
+    from the sentence because the decision's own field was missing or invalid."""
+    action_key: str | None
+    destination: str | None
+    key_from_text: bool = False
+    destination_from_text: bool = False
+
+
+def resolve_consequences(decision) -> Consequences:
+    """The action key and destination of a decision (pure).
+
+    ``action_category`` and ``destination`` are used when present and valid
+    against the closed sets (case and surrounding whitespace do not matter;
+    ``"none"`` or null mean no need and no move). Only when a field is absent
+    or invalid is the sentence read instead, with ``match_action_key`` or
+    ``_detect_location_from_action``.
+    """
+    decision = decision if isinstance(decision, dict) else {"chosen_action": str(decision or "")}
+    text = decision.get("chosen_action")
+    text = text if isinstance(text, str) else ""
+    key_ok, key = _structured_key(decision)
+    place_ok, place = _structured_destination(decision)
+    return Consequences(
+        action_key=key if key_ok else match_action_key(text),
+        destination=place if place_ok else _detect_location_from_action(text),
+        key_from_text=not key_ok,
+        destination_from_text=not place_ok,
+    )
+
+
+def resolve_action_key(decision) -> str | None:
+    """The action key a decision's consequences credit."""
+    return resolve_consequences(decision).action_key
+
+
+def resolve_destination(decision) -> str | None:
+    """Where a decision's consequences take her, ``None`` for nowhere new."""
+    return resolve_consequences(decision).destination
 
 
 def credit_completed_plan(plan, goal_system, amount=0.3):
@@ -633,6 +723,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         # A real world offers about a dozen fixed actions: forbidding the last
         # six would forbid most of them, so only the latest counts as recent.
         recent_actions=recent_actions[-1:] if scene is not None else recent_actions,
+        # A real world is moved through by its own actions, not by naming a place.
+        destinations=() if scene is not None else None,
     )
     chosen = usable_choice(action_response)
     _print_json("Action Response", action_response)
@@ -660,6 +752,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
 
     action_executor = create_maslow_action_executor(person.maslow_needs, context.get("sleep_config"))
     outcome = None
+    consequences = None
     matched_action = None
     fell_asleep = False
     if held_back:
@@ -686,8 +779,15 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         action_response["outcome_ok"] = outcome.ok
         matched_action = outcome.need_key
     else:
-        # Apply action effects to needs via keyword matching
-        matched_action = match_action_key(chosen)
+        # The decision says what it means; the sentence is read only when it does not.
+        consequences = resolve_consequences(action_response)
+        matched_action = consequences.action_key
+        if consequences.key_from_text:
+            print(f"  No usable action_category ({action_response.get('action_category')!r}); "
+                  f"matched the sentence instead: {matched_action}")
+        if consequences.destination_from_text:
+            print(f"  No usable destination ({action_response.get('destination')!r}); "
+                  f"read the sentence instead: {consequences.destination}")
 
     if not held_back:
         if getattr(person, "curiosity_system", None) is not None:
@@ -723,7 +823,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             )
 
         # Detect location change
-        new_location = outcome.place if outcome is not None else _detect_location_from_action(chosen)
+        new_location = outcome.place if outcome is not None else consequences.destination
         if new_location:
             old_location = context.get("jenbina_location", "Jenbina's House")
             if new_location != old_location:
@@ -813,6 +913,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             world_context=world_ctx,
             overall_satisfaction_before=satisfaction_at_action,
             overall_satisfaction_after=satisfaction_after,
+            goal_ids=action_response.get("goal_ids"),
+            plan_step=action_response.get("plan_step"),
+            lesson_ids=action_response.get("lesson_ids"),
         )
 
         delta_icon = "UP" if sat_delta >= 0 else "DOWN"
