@@ -12,10 +12,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
-from core.needs.maslow_needs import create_basic_needs_chain
 from core.needs.maslow_decision_chain import create_maslow_action_executor
 from core.cognition.asimov_check_chain import create_asimov_check_system
-from core.cognition.state_analysis_chain import create_state_analysis_system
 from core.environment.world_state import (
     create_world_description_system,
     create_comprehensive_world_state,
@@ -73,6 +71,29 @@ def get_person_dict(person):
             "low_needs": person.maslow_needs.get_low_needs()
         },
         "emotions": person.emotion_system.get_emotional_state_summary()
+    }
+
+
+def summarize_state_change(needs_before: dict, needs_after: dict, satisfaction_before: float,
+                           satisfaction_after: float, limit: int = 3) -> dict:
+    """What this beat did to her, computed from her needs rather than asked of an LLM.
+
+    The overall change and the ``limit`` needs that moved most (by at least
+    one point), each as a signed change in points.
+    """
+    changes = []
+    for name, before in (needs_before or {}).items():
+        after = (needs_after or {}).get(name)
+        try:
+            delta = float(after) - float(before)
+        except (TypeError, ValueError):
+            continue
+        if abs(delta) >= 1.0:
+            changes.append((abs(delta), name, round(delta, 1)))
+    changes.sort(key=lambda item: item[0], reverse=True)
+    return {
+        "overall_satisfaction_change": round(satisfaction_after - satisfaction_before, 1),
+        "needs_changed": {name: delta for _, name, delta in changes[:limit]},
     }
 
 
@@ -476,10 +497,12 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             goals_str=goals_text,
         )
 
-    # ── Parallel LLM calls (needs + world + monologue) ───────────
-    print(f"  [2] Running needs, world, monologue in parallel...")
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        needs_future = executor.submit(create_basic_needs_chain, llm_json_mode, person.maslow_needs)
+    # Her needs as they are, computed here: no LLM is asked to restate them.
+    needs_response = person_dict["maslow_needs"]
+
+    # ── Parallel LLM calls (world + monologue) ────────────────────
+    print(f"  [2] Running world, monologue in parallel...")
+    with ThreadPoolExecutor(max_workers=2) as executor:
         world_future = (
             executor.submit(world_chain, person, world, recent_actions=recent_actions_str)
             if world_chain is not None else None
@@ -490,7 +513,6 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             monologue_future = None
 
         with waiting():
-            needs_response = needs_future.result()
             world_response = (
                 world_future.result() if world_future is not None else json.dumps(scene.description_data())
             )
@@ -498,8 +520,6 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 monologue_future.result()
     record_thought(event_log, person.inner_monologue)
 
-    print(f"  Needs analysis complete")
-    _print_json("Needs Response", needs_response)
     print(f"  World description complete")
     _print_json("World Description", world_response)
     print(f"  Recent actions for context ({len(recent_actions)}): {recent_actions}")
@@ -655,16 +675,6 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     else:
         print(f"  No significant emotional changes")
 
-    # Sequential: state analysis
-    print(f"  [4b] Analyzing state changes...")
-    state_response = create_state_analysis_system(
-        llm_json_mode,
-        action_decision=action_response,
-        compliance_check=asimov_response
-    )
-    print(f"  State analysis complete")
-    _print_json("State Analysis", state_response)
-
     # ==================================================================
     # Stage 5: Learning & Updates
     # ==================================================================
@@ -682,6 +692,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     emotions_after = person.get_emotions_snapshot()
     satisfaction_after = person.maslow_needs.get_overall_satisfaction()
     sat_delta = satisfaction_after - satisfaction_before
+    state_response = summarize_state_change(needs_before, needs_after, satisfaction_before, satisfaction_after)
     chosen_action = action_response.get("chosen_action", "unknown") if isinstance(action_response, dict) else str(action_response)
     reasoning = action_response.get("reasoning", "") if isinstance(action_response, dict) else ""
     record_action(event_log, action_response, satisfaction_before, satisfaction_after, world_summary)

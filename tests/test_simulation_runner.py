@@ -45,11 +45,9 @@ def build_env(module):
     }
     patches = patch.multiple(
         module,
-        create_basic_needs_chain=lambda llm, needs: {"action": "rest", "reasoning": "r"},
         create_world_description_system=lambda llm: (lambda person, world, recent_actions="": WORLD_JSON),
         create_meta_cognitive_action_chain=lambda **k: dict(ACTION),
         create_asimov_check_system=lambda llm: (lambda resp: {"compliant": True}),
-        create_state_analysis_system=lambda llm, **k: {"ok": True},
         analyze_emotion_impact=lambda **k: {"joy": 8},
     )
     return person, meta, patches
@@ -286,6 +284,31 @@ class TestHeadlessParity(HeadlessFixture):
         self.assertEqual(
             debug["social_interaction_stats"], self.person.social_interaction_tracker.get_stats(),
         )
+
+    def test_needs_and_state_summaries_are_computed_without_an_llm(self):
+        self.assertFalse(hasattr(self.runner, "create_basic_needs_chain"))
+        self.assertFalse(hasattr(self.runner, "create_state_analysis_system"))
+        result = self.run_iteration()
+        needs = result["needs_response"]
+        self.assertEqual(set(needs), {"overall_satisfaction", "individual_needs", "critical_needs", "low_needs"})
+        self.assertEqual(needs, result["person_dict"]["maslow_needs"])
+        state = result["state_response"]
+        self.assertAlmostEqual(state["overall_satisfaction_change"], round(result["satisfaction_delta"], 1))
+        self.assertLessEqual(len(state["needs_changed"]), 3)
+        debug = self.context["debug_iterations"][-1]
+        self.assertIs(debug["needs_response"], needs)
+        self.assertIs(debug["state_response"], state)
+
+    def test_state_change_summary_keeps_the_largest_moves(self):
+        summary = self.runner.summarize_state_change(
+            {"hunger": 40, "sleep": 50, "love": 60, "security": 70, "fun": 10},
+            {"hunger": 70, "sleep": 45, "love": 60.4, "security": 58, "fun": 12},
+            50.0, 53.26,
+        )
+        self.assertEqual(summary, {
+            "overall_satisfaction_change": 3.3,
+            "needs_changed": {"hunger": 30.0, "security": -12.0, "sleep": -5.0},
+        })
 
     def test_optional_subsystems_and_an_unmatched_action_are_supported(self):
         self.person.social_interaction_tracker = None

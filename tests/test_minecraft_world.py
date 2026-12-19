@@ -708,10 +708,9 @@ class TestRunnerInMinecraft(unittest.TestCase):
 
     def test_an_unreachable_world_stops_the_beat_before_any_llm_call(self):
         self.bridge.fail_start = True
-        needs_chain = self.stack.enter_context(patch.object(self.runner, "create_basic_needs_chain"))
         with self.assertRaises(WorldUnavailable):
             self.run_beat()
-        needs_chain.assert_not_called()
+        self.world_chain.assert_not_called()
         self.decide.assert_not_called()
         self.assertEqual(self.context["event_log"].recent(), [])
 
