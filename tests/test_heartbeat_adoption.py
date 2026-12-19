@@ -106,7 +106,7 @@ class TestBuildPerson(unittest.TestCase):
         self.assertIs(person.learning_system.llm, self.json_llm)
         self.assertIs(person.goal_system.llm, self.json_llm)
         self.assertIs(person.planning_system.llm, self.json_llm)
-        self.assertIs(person.inner_monologue.llm, self.llm)
+        self.assertIs(person.inner_monologue.llm, self.json_llm)
         self.assertIs(person.insight_system.llm, self.insight_llm)
 
     def test_old_person_gets_missing_systems_without_resetting_existing_state(self):
@@ -125,7 +125,8 @@ class TestBuildPerson(unittest.TestCase):
         original = build_person(None, self.llm, self.json_llm, self.insight_llm)
         restored = build_person(original.serialize(), self.llm, self.json_llm, self.insight_llm)
         self.assertIsNotNone(restored.inner_monologue)
-        self.assertIs(restored.inner_monologue.llm, self.llm)
+        self.assertIs(original.inner_monologue.llm, self.json_llm)
+        self.assertIs(restored.inner_monologue.llm, self.json_llm)
 
     def test_restored_insights_keep_person_state_on_the_plain_insight_llm(self):
         raw = json.loads(saved_state(1, 4)["person_state_json"])

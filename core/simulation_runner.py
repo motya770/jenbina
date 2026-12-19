@@ -62,8 +62,8 @@ class BeatAbandoned(RuntimeError):
 
 
 class BeatFailed(RuntimeError):
-    """The beat produced nothing she could act on (an unusable decision, or
-    one the world could not match); the host counts it as a failed beat."""
+    """The beat produced no decision she could act on; the host counts it as
+    a failed beat."""
 
 
 def usable_choice(action_response) -> str | None:
@@ -375,8 +375,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         stopped her: nothing was done and ``matched_action`` is ``None``).
 
     Raises:
-        BeatFailed: the decision had no usable chosen action, or a real world
-            matched it to nothing it offers. Nothing is recorded or credited.
+        BeatFailed: the decision had no usable chosen action. Nothing is
+            recorded or credited.
         BeatAbandoned: her host stopped hosting her before she acted in a
             real world.
     """
@@ -672,10 +672,6 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             voice=Voice(person, llm_json_mode), keep_going=still_hosting,
         )
         print(f"  World outcome ({'ok' if outcome.ok else 'not ok'}): {outcome.summary}")
-        if outcome.action is None:
-            # The world offers nothing like what she chose, so nothing was
-            # done there: a failed beat, not an action on her timeline.
-            raise BeatFailed(f"Her choice matched nothing the world offers: {chosen}")
         action_response["outcome"] = outcome.summary
         action_response["outcome_ok"] = outcome.ok
         matched_action = outcome.need_key

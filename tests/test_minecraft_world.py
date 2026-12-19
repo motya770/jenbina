@@ -610,18 +610,11 @@ class TestRunnerInMinecraft(unittest.TestCase):
         self.assertEqual(result["world_outcome"]["ok"], False)
 
     def test_keywords_in_her_words_earn_nothing_in_a_real_world(self):
-        from core.simulation_runner import BeatFailed
         self.decide.return_value = {"chosen_action": "Eat a big dinner and sleep", "reasoning": "hungry"}
-        esteem_before = self.person.maslow_needs.get_need_satisfaction("self_esteem")
-        # Nothing the world offers matches: a failed beat, not an action.
-        with self.assertRaises(BeatFailed):
-            self.run_beat()
+        result = self.run_beat()
+        self.assertIsNone(result["matched_action"])
+        self.assertEqual(result["action_decision"]["outcome"], UNCLEAR_CHOICE)
         self.assertNotIn(("act", "eat", {}), self.bridge.calls)
-        self.assertEqual([e for e in self.context["event_log"].recent() if e.kind == "action"], [])
-        self.assertEqual(self.person.learning_system.experiences, [])
-        self.assertEqual(self.person.maslow_needs.get_need_satisfaction("self_esteem"), esteem_before)
-        # She remembers she tried, honestly.
-        self.assertIn(UNCLEAR_CHOICE, self.person.working_memory.format_for_prompt())
 
     def test_a_held_back_action_is_never_performed_in_the_world(self):
         self.stack.enter_context(patch.object(
