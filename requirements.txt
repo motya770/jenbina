@@ -2,9 +2,13 @@ langchain==0.3.27
 langchain-openai==0.2.14
 openai==1.59.5
 streamlit==1.38.0
-langchain-nomic==0.1.4
 chromadb==1.0.15
+# tokenizers 1.x drops Tokenizer.enable_truncation, which ChromaDB 1.0.15's default embedding function calls
+tokenizers<1
 neo4j==5.28.2
+requests==2.34.2
+oauthlib==4.0.1
+pillow==10.4.0
 pytest==8.4.1
 pytest-cov==6.2.1
 pytest-playwright>=0.5.0
