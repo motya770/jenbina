@@ -74,11 +74,12 @@ jenbina/
 │   └── sprites/                 # Committed pixel sprite sheets and 8x8 icons (python -m core.ui.sprites.build)
 ├── old/                         # Legacy/archived code
 ├── requirements.txt             # Python dependencies
+├── pytest.ini                   # Pytest defaults: testpaths, tests/e2e excluded, 120 s timeout
 ├── run_app.py                   # Launcher script
 ├── run_heartbeat.py             # Standalone heartbeat host (alternative to the app process)
 ├── run_jenbina.py               # Alternative launcher
-├── clear_chromadb.py            # Utility: clear vector database
-├── clear_memory.py              # Utility: clear memory system
+├── clear_chromadb.py            # Utility: delete every ChromaDB collection
+├── clear_memory.py              # Utility: empty the conversation memory collection
 ├── .env.example                 # Environment variable template
 └── .streamlit/config.toml       # Streamlit theme configuration
 ```
@@ -185,11 +186,13 @@ python tests/run_chain_tests.py
 
 ### Utility Commands
 
+Run from the project root; both act on ChromaDB in `./jenbina_memory/` and leave `users.db` alone.
+
 ```bash
-# Clear ChromaDB vector database
+# Delete every ChromaDB collection
 python clear_chromadb.py
 
-# Clear all memory
+# Empty the conversation memory collection
 python clear_memory.py
 ```
 
