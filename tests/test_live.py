@@ -87,6 +87,21 @@ class TestSharedHost(unittest.TestCase):
             self.assertTrue(shared_init.require_auth())
             self.assertIs(st.session_state.person, host.person)
 
+    def test_skipped_sign_in_shows_a_warning_banner_on_every_run(self):
+        for skip, warned in (("1", True), ("0", False)):
+            with self.subTest(skip=skip), patch.object(shared_init, "st") as st, \
+                    patch.dict("os.environ", {"JENBINA_SKIP_AUTH": skip}), \
+                    patch.object(shared_init, "get_host", return_value=MagicMock(hosting=True)), \
+                    patch.object(shared_init, "UserDatabase"), \
+                    patch.object(shared_init, "render_auth_page", return_value=True), \
+                    patch.object(shared_init, "render_user_header"), \
+                    patch.object(shared_init, "init_session_state"):
+                st.session_state = _FakeSessionState(current_user={"id": 1})
+                self.assertTrue(shared_init.require_auth())
+                self.assertTrue(shared_init.require_auth())
+                calls = [c for c in st.warning.call_args_list if c.args == (shared_init.SKIP_AUTH_WARNING,)]
+                self.assertEqual(len(calls), 2 if warned else 0)
+
     def test_auth_refuses_another_process_without_initializing_a_private_person(self):
         with patch.object(shared_init, "st") as st, \
                 patch.dict("os.environ", {"JENBINA_SKIP_AUTH": "0"}), \
@@ -104,11 +119,14 @@ class TestSharedHost(unittest.TestCase):
 
 
 class TestHomeScreen(unittest.TestCase):
-    def run_home(self, *, message=None, clicked=False, chat_error=None):
+    def run_home(self, *, message=None, clicked=False, chat_error=None, admin=True, refusal=None,
+                 notice=None):
         stack = ExitStack()
         self.addCleanup(stack.close)
         st = MagicMock()
         st.session_state = _FakeSessionState(current_user={"id": 2, "display_name": "Bob"}, memory_manager=object())
+        if notice is not None:
+            st.session_state["chat_notice"] = notice
         st.columns.return_value = [MagicMock(), MagicMock()]
         st.radio.return_value = "All"
         st.chat_input.return_value = message
@@ -152,6 +170,7 @@ class TestHomeScreen(unittest.TestCase):
             "core.ui.pixel_theme.inject_pixel_css": None,
             "core.ui.chat.ensure_greeting": None,
             "core.ui.chat.handle_user_input": None,
+            "core.ui.chat.chat_refusal": refusal,
             "core.ui.chat.update_system_stage": None,
             "core.ui.rail.render_status_rail": MagicMock(),
             "core.ui.rail.render_heartbeat_card": clicked,
@@ -162,7 +181,7 @@ class TestHomeScreen(unittest.TestCase):
         }
         mocks = {name: stack.enter_context(patch(name, return_value=value)) for name, value in replacements.items()}
         # Imported here so the pre-implementation failure reports the missing module.
-        stack.enter_context(patch("core.ui.admin.is_admin", return_value=True))
+        stack.enter_context(patch("core.ui.admin.is_admin", return_value=admin))
         stack.enter_context(patch.dict(sys.modules, {"streamlit": st}))
         runpy.run_path(str(Path(__file__).resolve().parents[1] / "core" / "app.py"))
         return st, host, mocks, fragments, turn, world
@@ -215,6 +234,25 @@ class TestHomeScreen(unittest.TestCase):
         mocks["core.ui.chat.handle_user_input"].assert_not_called()
         self.assertIn("moved to another process", st.info.call_args.args[0])
         st.rerun.assert_not_called()
+
+    def test_a_refused_message_never_reaches_her_and_shows_a_notice_after_the_rerun(self):
+        st, host, mocks, _, _, _ = self.run_home(message="x" * 5000, refusal="Too long")
+        mocks["core.ui.chat.chat_refusal"].assert_called_once_with("x" * 5000)
+        host.chat_turn.assert_not_called()
+        mocks["core.ui.chat.handle_user_input"].assert_not_called()
+        self.assertEqual(st.session_state["chat_notice"], "Too long")
+        st.rerun.assert_called_once()
+
+        st, _, _, _, _, _ = self.run_home(notice="Too long")
+        st.warning.assert_called_once_with("Too long")
+        self.assertNotIn("chat_notice", st.session_state)
+
+    def test_debug_mode_is_offered_to_the_admin_only(self):
+        st, _, _, _, _, _ = self.run_home(admin=False)
+        st.checkbox.assert_not_called()
+        self.assertFalse(st.session_state["debug_mode"])
+        st, _, _, _, _, _ = self.run_home(admin=True)
+        st.checkbox.assert_called_once()
 
     def test_step_once_uses_the_host_and_reruns_the_app(self):
         st, host, _, _, _, _ = self.run_home(clicked=True)
