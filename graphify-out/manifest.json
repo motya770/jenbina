@@ -210,9 +210,9 @@
     "semantic_hash": "1bcfa1cd8fdae54bc3cd20d956f33897"
   },
   "core/interaction/chat_handler.py": {
-    "mtime": 1797644239.7125704,
-    "seen": 1797644393.6130004,
-    "ast_hash": "28a94aabcfa0ffbe40e0a313c359558f",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6116238,
+    "ast_hash": "d629ac8f70f89fcab6b4ff63bb40f8c6",
     "semantic_hash": ""
   },
   "core/interaction/guardrails.py": {
@@ -312,9 +312,9 @@
     "semantic_hash": "a2f43e364f137ada015ba38c2f3f7b2d"
   },
   "core/person/person.py": {
-    "mtime": 1797644239.7176118,
-    "seen": 1797644393.6130238,
-    "ast_hash": "20e21fd8f27c374880d6b510ee5b538e",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6116455,
+    "ast_hash": "690cf60c5de3e6ee65830c2c7da2f426",
     "semantic_hash": ""
   },
   "core/planning/__init__.py": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "core/simulation_runner.py": {
-    "mtime": 1797644239.7176118,
-    "seen": 1797644393.613029,
-    "ast_hash": "d4cd8118e9e2c5013bc9defa931c9e5b",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6116505,
+    "ast_hash": "61ede728d13a2da5912ace007edb7731",
     "semantic_hash": ""
   },
   "core/social/__init__.py": {
@@ -354,15 +354,15 @@
     "semantic_hash": "2e979b8e914fc269f5dbda3d5d7ed151"
   },
   "core/social/social_cognition.py": {
-    "mtime": 1797637947.7557392,
-    "seen": 1797644393.6130311,
-    "ast_hash": "ddf4620e1ba1880a152a9d8db2ebff36",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6116524,
+    "ast_hash": "dc9721ca8447e696e894c6aad128235c",
     "semantic_hash": ""
   },
   "core/social/social_interaction_tracker.py": {
-    "mtime": 1797637947.7557392,
-    "seen": 1797644393.6130323,
-    "ast_hash": "3a6250c8a288d4320336648f0a635026",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6116536,
+    "ast_hash": "9912af84d754fa4783d0f66e021c20b8",
     "semantic_hash": ""
   },
   "core/ui/__init__.py": {
@@ -378,9 +378,9 @@
     "semantic_hash": ""
   },
   "core/ui/chat.py": {
-    "mtime": 1797643742.7885408,
-    "seen": 1797644393.6130414,
-    "ast_hash": "634dcfcd9889be899c8324e417f4ad89",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6116638,
+    "ast_hash": "b50b56b5c50fbf2d6dfe9064f5d8faa6",
     "semantic_hash": ""
   },
   "core/ui/shared_init.py": {
@@ -606,15 +606,15 @@
     "semantic_hash": ""
   },
   "tests/test_person.py": {
-    "mtime": 1797637947.8514352,
-    "seen": 1797644393.6131523,
-    "ast_hash": "3d27cdaf365ba2d94ddf6f6017f8cde3",
+    "mtime": 1797689611.195612,
+    "seen": 1797689652.6117504,
+    "ast_hash": "66efd490533138053dfbec7922e40070",
     "semantic_hash": ""
   },
   "tests/test_person_legacy.py": {
-    "mtime": 1797641084.694129,
-    "seen": 1797644393.6131535,
-    "ast_hash": "a6cb2e20705874bd42315c0690ff1e98",
+    "mtime": 1797689611.195612,
+    "seen": 1797689652.6117518,
+    "ast_hash": "f25358f2bd22494d53a1011289dd1306",
     "semantic_hash": ""
   },
   "tests/test_planning_system.py": {
@@ -642,9 +642,9 @@
     "semantic_hash": ""
   },
   "tests/test_social_interaction_tracker.py": {
-    "mtime": 1797637947.8514352,
-    "seen": 1797644393.6131666,
-    "ast_hash": "fc0a7f0bd509d4d9602731138d09448f",
+    "mtime": 1797689611.195612,
+    "seen": 1797689652.611764,
+    "ast_hash": "c8d9e84695d5a2e3d44d5b133219fe2b",
     "semantic_hash": ""
   },
   "tests/test_summary.py": {
@@ -702,9 +702,9 @@
     "semantic_hash": "84ecd6773e6e01508f36ca4090e042d3"
   },
   "CLAUDE.md": {
-    "mtime": 1797644239.709455,
-    "seen": 1797644393.613178,
-    "ast_hash": "19b3f11fe310e370e5292a8900dbeee3",
+    "mtime": 1797689611.1893868,
+    "seen": 1797689652.611775,
+    "ast_hash": "4e9da365bca27f73303bb0c6e873f4f6",
     "semantic_hash": ""
   },
   "CURRENT_ARCHITECTURE_DIAGRAMS.md": {
@@ -720,9 +720,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1797644239.709455,
-    "seen": 1797644393.6131814,
-    "ast_hash": "7907a9f2b774f138d6cf1bc2fcc843ac",
+    "mtime": 1797689611.1893868,
+    "seen": 1797689652.6117775,
+    "ast_hash": "931d60b5366bd173b2f756a12b762a08",
     "semantic_hash": ""
   },
   "docs/plans/2026-02-07-goal-system-design.md": {
@@ -1182,9 +1182,9 @@
     "semantic_hash": ""
   },
   "tests/test_chat_ui.py": {
-    "mtime": 1797643742.796541,
-    "seen": 1797644393.6131146,
-    "ast_hash": "f147351c7570771e2461ccc8bc51aa75",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6117187,
+    "ast_hash": "8160afea9f47338eac98b1025b354888",
     "semantic_hash": ""
   },
   "tests/test_rail.py": {
@@ -1194,9 +1194,9 @@
     "semantic_hash": ""
   },
   "tests/test_simulation_runner.py": {
-    "mtime": 1797643205.886684,
-    "seen": 1797644393.613164,
-    "ast_hash": "515f3dd2815f7faa8d4931804373618f",
+    "mtime": 1797689611.195612,
+    "seen": 1797689652.6117623,
+    "ast_hash": "063a7e5abaa9af1933d61cc8ed1d1d8c",
     "semantic_hash": ""
   },
   "tests/test_timeline.py": {
@@ -1272,9 +1272,9 @@
     "semantic_hash": ""
   },
   "core/heartbeat/adoption.py": {
-    "mtime": 1797637947.7534392,
-    "seen": 1797644393.6129856,
-    "ast_hash": "3a92d2af5c579d8775e52ca5c67e6b1f",
+    "mtime": 1797689611.1893868,
+    "seen": 1797689652.6116095,
+    "ast_hash": "2121e55dfaad46c73ed024d793b27a0d",
     "semantic_hash": ""
   },
   "core/heartbeat/being.py": {
@@ -1284,9 +1284,9 @@
     "semantic_hash": ""
   },
   "core/heartbeat/host.py": {
-    "mtime": 1797644239.7125704,
-    "seen": 1797644393.6129882,
-    "ast_hash": "51a073aa5da7c4626df5d9310230f552",
+    "mtime": 1797689611.1928601,
+    "seen": 1797689652.6116126,
+    "ast_hash": "bc88aba79068c049c5b9d6e5efaec607",
     "semantic_hash": ""
   },
   "core/heartbeat/outreach.py": {
@@ -1302,9 +1302,9 @@
     "semantic_hash": ""
   },
   "core/heartbeat/store.py": {
-    "mtime": 1797644239.7125704,
-    "seen": 1797644393.612992,
-    "ast_hash": "d0389339cac1f83ab31ebc925739ce88",
+    "mtime": 1797689611.1928601,
+    "seen": 1797689652.611617,
+    "ast_hash": "9ba5858fd6220dc9b9527a9957c49260",
     "semantic_hash": ""
   },
   "core/ui/admin.py": {
@@ -1326,15 +1326,15 @@
     "semantic_hash": ""
   },
   "tests/test_heartbeat_adoption.py": {
-    "mtime": 1797641463.9640017,
-    "seen": 1797644393.613129,
-    "ast_hash": "5647160831be8887574301dd4004cb18",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.61173,
+    "ast_hash": "b635483a6cdf6bf8f905badcdc42ecec",
     "semantic_hash": ""
   },
   "tests/test_heartbeat_host.py": {
-    "mtime": 1797642199.0516388,
-    "seen": 1797644393.6131303,
-    "ast_hash": "0241e8fc7e4a9da6bb0c68e339508941",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.6117315,
+    "ast_hash": "bcf087a396f41534160bafa6d88c1547",
     "semantic_hash": ""
   },
   "tests/test_heartbeat_outreach.py": {
@@ -1350,9 +1350,9 @@
     "semantic_hash": ""
   },
   "tests/test_heartbeat_store.py": {
-    "mtime": 1797637947.8511932,
-    "seen": 1797644393.6131344,
-    "ast_hash": "3ed89cf9ed0c2332219ce2f82580cc6e",
+    "mtime": 1797689611.1934643,
+    "seen": 1797689652.611735,
+    "ast_hash": "df95dc8a8b7dbcf12b31fc3ae3233fb4",
     "semantic_hash": ""
   },
   "tests/test_live.py": {
@@ -1362,9 +1362,9 @@
     "semantic_hash": ""
   },
   "tests/test_privacy.py": {
-    "mtime": 1797644248.8086133,
-    "seen": 1797644393.6131568,
-    "ast_hash": "3f7904370cb00b68b98a49f9e6290f16",
+    "mtime": 1797689611.195612,
+    "seen": 1797689652.6117556,
+    "ast_hash": "05bd91817df1c73e0c41ae156ed6ebb5",
     "semantic_hash": ""
   },
   "tests/test_run_heartbeat.py": {
