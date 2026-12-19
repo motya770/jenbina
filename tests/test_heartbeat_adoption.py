@@ -191,13 +191,13 @@ class TestAdoption(unittest.TestCase):
         self.assertEqual(len(person.learning_system.experiences), 9)
         self.assertTrue(all(item.action_taken.startswith("Action 2-")
                             for item in person.learning_system.experiences))
-        self.assertEqual(person.conversations["Bob"].messages[0].content, "bob-hello")
-        self.assertEqual(person.conversations["Ann"].messages[0].content, "ann-hello")
-        self.assertEqual(person.social_cognition.models["Ann"].user_dossier, {"job": "ANN-JOB"})
-        self.assertEqual(person.social_cognition.models["Bob"].last_visit_time, VISIT)
-        self.assertEqual(person.social_cognition.models["Ann"].last_visit_time, VISIT)
-        self.assertFalse(person.insight_system.should_generate_first_impression({"x": 1}, "Bob"))
-        self.assertTrue(person.insight_system.should_generate_first_impression({"x": 1}, "Ann"))
+        self.assertEqual(person.conversations["user:2"].messages[0].content, "bob-hello")
+        self.assertEqual(person.conversations["user:1"].messages[0].content, "ann-hello")
+        self.assertEqual(person.social_cognition.models["user:1"].user_dossier, {"job": "ANN-JOB"})
+        self.assertEqual(person.social_cognition.models["user:2"].last_visit_time, VISIT)
+        self.assertEqual(person.social_cognition.models["user:1"].last_visit_time, VISIT)
+        self.assertFalse(person.insight_system.should_generate_first_impression({"x": 1}, "user:2"))
+        self.assertTrue(person.insight_system.should_generate_first_impression({"x": 1}, "user:1"))
         self.assertIs(person.insight_system.llm, self.insight_llm)
         self.assertEqual(situation, Situation.fresh(NOW))
         source_events = self.user_db.get_events(2)
@@ -209,8 +209,8 @@ class TestAdoption(unittest.TestCase):
         self.assertEqual(saved_situation, situation.to_dict())
         restored = build_person(saved_json, self.llm, self.json_llm, self.insight_llm)
         self.assertEqual(len(restored.learning_system.experiences), 9)
-        self.assertEqual(restored.social_cognition.models["Bob"].last_visit_time, VISIT)
-        self.assertFalse(restored.insight_system.should_generate_first_impression({"x": 1}, "Bob"))
+        self.assertEqual(restored.social_cognition.models["user:2"].last_visit_time, VISIT)
+        self.assertFalse(restored.insight_system.should_generate_first_impression({"x": 1}, "user:2"))
         self.assertTrue(any("2" in line for line in logged.output))
         for llm in (self.llm, self.json_llm, self.insight_llm):
             llm.invoke.assert_not_called()
@@ -218,8 +218,8 @@ class TestAdoption(unittest.TestCase):
     def test_two_accounts_with_one_name_never_share_a_conversation(self):
         self.populate()
         person, _, _ = self.adopt()
-        self.assertEqual(self.store.people(), {1: "Ann", 2: "Bob", 3: "Ann (2)"})
-        self.assertEqual(person.conversations["Ann"].messages[0].content, "ann-hello")
+        self.assertEqual(self.store.people(), {1: "user:1", 2: "user:2", 3: "user:3"})
+        self.assertEqual(person.conversations["user:1"].messages[0].content, "ann-hello")
         other_key = self.store.people()[3]
         other = person.conversations[other_key]
         self.assertEqual(other.outsider_name, other_key)
@@ -231,16 +231,30 @@ class TestAdoption(unittest.TestCase):
                          {"job": "OTHER-ANN-JOB"})
         self.assertEqual(person.social_cognition.models[other_key].beliefs, ["Belief of user 3"])
         self.assertFalse(person.insight_system.should_generate_first_impression({"x": 1}, other_key))
-        self.assertTrue(person.insight_system.should_generate_first_impression({"x": 1}, "Ann"))
+        self.assertTrue(person.insight_system.should_generate_first_impression({"x": 1}, "user:1"))
 
-    def test_adopted_user_registers_first_and_keeps_the_plain_name(self):
+    def test_adopted_user_and_a_namesake_each_keep_their_own_history(self):
         self.populate()
         person, _, report = self.adopt(prefer_user_id=3)
         self.assertEqual(report.adopted_user_id, 3)
-        self.assertEqual(self.store.people()[3], "Ann")
-        self.assertEqual(self.store.people()[1], "Ann (2)")
-        self.assertEqual(person.conversations["Ann"].messages[0].content, "other-ann-hello")
-        self.assertEqual(person.conversations["Ann (2)"].messages[0].content, "ann-hello")
+        self.assertEqual(self.store.people()[3], "user:3")
+        self.assertEqual(self.store.people()[1], "user:1")
+        self.assertEqual(person.conversations["user:3"].messages[0].content, "other-ann-hello")
+        self.assertEqual(person.conversations["user:1"].messages[0].content, "ann-hello")
+        # The name both accounts share is no longer a key at all.
+        self.assertNotIn("Ann", person.conversations)
+        self.assertNotIn("Ann", person.social_cognition.models)
+
+    def test_a_key_left_in_her_saved_state_is_never_given_to_a_new_account(self):
+        self.populate()
+        raw = json.loads(self.user_db.load_person_state(2))
+        # An older save of hers still holds a conversation under "user:5".
+        raw["conversations"]["user:5"] = raw["conversations"]["Bob"]
+        self.user_db.save_person_state(2, json.dumps(raw))
+        person, _, _ = self.adopt()
+        key = self.store.person_key(5, "Eve", taken=person.holds_person_key)
+        self.assertNotEqual(key, "user:5")
+        self.assertFalse(person.holds_person_key(key))
 
     def test_old_rows_are_untouched(self):
         self.populate()
@@ -298,7 +312,7 @@ class TestAdoption(unittest.TestCase):
             }}
             self.user_db.save_person_state(user_id, json.dumps(raw))
         person, _, _ = self.adopt()
-        for key in ("Bob", "Ann (2)"):
+        for key in ("user:2", "user:3"):
             with self.subTest(key=key):
                 self.assertEqual(person.social_cognition.models[key].last_visit_time, VISIT)
                 self.assertFalse(person.insight_system.should_generate_first_impression({"x": 1}, key))
@@ -318,9 +332,9 @@ class TestAdoption(unittest.TestCase):
         user = self.add_unnamed_user()
         person, _, report = self.adopt()
         self.assertEqual(report.imported_user_ids, [1, 3, 4])
-        self.assertEqual(self.store.people()[4], "User 4")
-        self.assertEqual(person.conversations["User 4"].messages[0].content, "unnamed-hello")
-        self.assertEqual(person.social_cognition.models["User 4"].user_dossier,
+        self.assertEqual(self.store.people()[4], "user:4")
+        self.assertEqual(person.conversations["user:4"].messages[0].content, "unnamed-hello")
+        self.assertEqual(person.social_cognition.models["user:4"].user_dossier,
                          {"job": "UNNAMED-JOB"})
         self.assertNotIn(user["email"], person.conversations)
         self.assertNotIn(user["email"], person.social_cognition.models)
@@ -330,11 +344,11 @@ class TestAdoption(unittest.TestCase):
         user = self.add_unnamed_user()
         person, _, report = self.adopt(prefer_user_id=user["id"])
         self.assertEqual(report.adopted_user_id, 4)
-        self.assertEqual(person.conversations["User 4"].outsider_name, "User 4")
-        self.assertEqual(person.conversations["User 4"].messages[0].content, "unnamed-hello")
-        self.assertEqual(person.social_cognition.models["User 4"].user_dossier,
+        self.assertEqual(person.conversations["user:4"].outsider_name, "user:4")
+        self.assertEqual(person.conversations["user:4"].messages[0].content, "unnamed-hello")
+        self.assertEqual(person.social_cognition.models["user:4"].user_dossier,
                          {"job": "UNNAMED-JOB"})
-        self.assertFalse(person.insight_system.should_generate_first_impression({"x": 1}, "User 4"))
+        self.assertFalse(person.insight_system.should_generate_first_impression({"x": 1}, "user:4"))
         self.assertNotIn(user["email"], person.conversations)
         self.assertNotIn(user["email"], person.social_cognition.models)
 
@@ -350,7 +364,7 @@ class TestAdoptionSafety(TestAdoption):
                                            self.insight_llm, NOW)
         self.assertEqual(report.adopted_user_id, 1)
         self.assertEqual(report.imported_user_ids, [4])
-        self.assertEqual(person.conversations["E2E Test User"].messages[0].content, "test-hello")
+        self.assertEqual(person.conversations["user:4"].messages[0].content, "test-hello")
 
     def test_one_unreadable_history_does_not_block_her_start(self):
         self.populate()

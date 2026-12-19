@@ -323,8 +323,9 @@ class TestHeadlessParity(HeadlessFixture):
         self.run_iteration()
         debug = self.context["debug_iterations"][-1]
         self.assertEqual(debug["curiosity_stats"], self.person.curiosity_system.get_stats())
+        # The admin's Debug Info page sees everything, names included.
         self.assertEqual(
-            debug["social_interaction_stats"], self.person.social_interaction_tracker.get_stats(),
+            debug["social_interaction_stats"], self.person.social_interaction_tracker.get_full_stats(),
         )
 
     def test_needs_and_state_summaries_are_computed_without_an_llm(self):
@@ -537,10 +538,14 @@ class TestSleepGate(HeadlessFixture):
 class TestHeadlessProactive(HeadlessFixture):
     def test_message_goes_to_the_target_with_proactive_type(self):
         user_db = MagicMock()
+        user_db.get_user_by_id.return_value = {"id": 7, "display_name": "Ann Lee", "email": "a@x.y"}
         self.context.update(proactive_target=(7, "Ann"), user_db=user_db, user_id=9, display_name="Bob")
         result = self.run_iteration()
         self.check_triggers.assert_called_once_with(self.person, "Ann")
-        self.assertEqual(self.generate.call_args.kwargs["display_name"], "Ann")
+        # Read and written under the account's key; addressed by its name.
+        self.assertEqual(self.generate.call_args.kwargs["person_key"], "Ann")
+        self.assertEqual(self.generate.call_args.kwargs["display_name"], "Ann Lee")
+        user_db.get_user_by_id.assert_called_once_with(7)
         message = self.person.conversations["Ann"].messages[-1]
         self.assertEqual((message.content, message.message_type), ("Still there?", "proactive"))
         self.assertNotIn("Bob", self.person.conversations)

@@ -146,9 +146,9 @@ class TestLegacyPerson(unittest.TestCase):
         stats = p.get_communication_stats()
         self.assertEqual(stats["total_conversations"], 2)
         self.assertEqual(stats["total_messages"], 3)
-        self.assertIsInstance(stats["most_active_conversations"], list)
-        # Bob has 2 messages, should be first
-        self.assertEqual(stats["most_active_conversations"][0]["outsider"], "Bob")
+        # Nobody is named or counted one by one.
+        self.assertNotIn("most_active_conversations", stats)
+        self.assertNotIn("Bob", str(stats))
 
     def test_get_current_state(self):
         p = Person()

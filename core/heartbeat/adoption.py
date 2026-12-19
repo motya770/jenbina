@@ -114,7 +114,12 @@ def adopt_existing(store: BeingStore, user_db, llm, llm_json_mode, insight_llm, 
     person = build_person(chosen["person_state_json"], llm, llm_json_mode, insight_llm)
     user = user_db.get_user_by_id(chosen_id)
     display_name = user.get("display_name")
-    chosen_key = store.person_key(chosen_id, display_name)
+
+    def taken(key):
+        # A key that already holds anything of hers is never given out.
+        return person.holds_person_key(key)
+
+    chosen_key = store.person_key(chosen_id, display_name, taken=taken)
     chosen_data = _read_state(chosen["person_state_json"])
     # The old UI fell back to email for unnamed accounts. Use it only to find
     # their saved history; the new registry and prompt-facing keys never do.
@@ -136,7 +141,7 @@ def adopt_existing(store: BeingStore, user_db, llm, llm_json_mode, insight_llm, 
         try:
             user = user_db.get_user_by_id(user_id)
             display_name = user.get("display_name")
-            key = store.person_key(user_id, display_name)
+            key = store.person_key(user_id, display_name, taken=taken)
             _import_partner(person, data, display_name or user.get("email") or key, key)
         except Exception:
             # One account's unreadable history must not keep her from starting.

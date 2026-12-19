@@ -144,11 +144,12 @@ def create_metadata_from_person_state(person_state, world_description=None, acti
     return metadata
 
 
-def _build_subsystem_context(person, needs=None, emotions=None):
+def _build_subsystem_context(person, needs=None, emotions=None, partner=None):
     """Extract formatted context from all person subsystems.
 
-    Returns a list of (label, text) tuples, skipping any subsystem that
-    is missing or returns a default/empty output.
+    ``partner`` is the key of the person the prompt is for: the only one
+    the social day may name. Returns a list of (label, text) tuples,
+    skipping any subsystem that is missing or returns a default/empty output.
     """
     parts = []
 
@@ -182,7 +183,7 @@ def _build_subsystem_context(person, needs=None, emotions=None):
         _add("Working memory", person.working_memory.format_for_prompt())
 
     if getattr(person, "social_interaction_tracker", None) is not None:
-        _add("Social day", person.social_interaction_tracker.format_for_prompt())
+        _add("Social day", person.social_interaction_tracker.format_for_prompt(partner=partner))
 
     return parts
 
@@ -222,14 +223,18 @@ def history_context(sim_history, limit=6):
 
 
 def generate_proactive_message(person, llm, triggers, display_name="User",
-                               recent_actions=None, world_context=None):
+                               recent_actions=None, world_context=None, person_key=None):
     """Generate a 1-3 sentence natural message Jenbina sends on her own.
+
+    Built only from her own state and the recipient's own data: nobody else
+    is identified in the prompt.
 
     Args:
         person: The Person instance.
         llm: LLM instance to generate the message.
         triggers: Dict of trigger contexts from check_proactive_message.
         display_name: Name shown for the user.
+        person_key: The recipient's person key (``display_name`` by default).
         recent_actions: Optional list of recent action strings.
         world_context: Optional string like "home, evening, rainy".
 
@@ -256,11 +261,13 @@ def generate_proactive_message(person, llm, triggers, display_name="User",
         trigger_lines.append(f"Bored ({t['boredom']:.2f}) and curious ({t['curiosity']:.2f})")
     triggers_str = "; ".join(trigger_lines)
 
+    key = person_key or display_name
+
     # Social model context
     social_ctx = ""
     if getattr(person, "social_cognition", None) is not None:
         try:
-            model = person.social_cognition.get_or_create_model(display_name)
+            model = person.social_cognition.get_or_create_model(key)
             rel = model.relationship
             social_ctx = f"Relationship: trust={rel.trust:.0f}, closeness={rel.closeness:.0f}."
         except Exception:
@@ -270,7 +277,8 @@ def generate_proactive_message(person, llm, triggers, display_name="User",
     needs_snapshot = person.get_needs_snapshot() if hasattr(person, "get_needs_snapshot") else {}
     all_emotions = person.emotion_system.get_emotional_state_summary().get("emotions", {})
     subsystem_lines = ""
-    for label, text in _build_subsystem_context(person, needs=needs_snapshot, emotions=all_emotions):
+    for label, text in _build_subsystem_context(person, needs=needs_snapshot, emotions=all_emotions,
+                                                partner=key):
         subsystem_lines += f"- {label}: {text}\n"
 
     world_line = f"- World: {world_context}\n" if world_context else ""
@@ -328,8 +336,16 @@ def handle_chat_interaction(
     person=None,
     conversation_partner_name="User",
     recent_actions=None,
+    partner_display_name=None,
 ):
-    """Handle chat interactions with Jenbina using Chroma memory."""
+    """Handle chat interactions with Jenbina using Chroma memory.
+
+    ``conversation_partner_name`` is the partner's person key: everything
+    about them is read and written under it, and nothing about anyone else
+    is read. ``partner_display_name`` is how she addresses them (the key by
+    default).
+    """
+    partner_name = partner_display_name or conversation_partner_name
     if user_input:
         # Display user message
         st.chat_message("user", avatar=_chat_avatar("user")).write(user_input)
@@ -473,7 +489,7 @@ def handle_chat_interaction(
         if person is not None and getattr(person, "social_cognition", None) is not None:
             social = person.social_cognition
             social.observe_entity_message(conversation_partner_name, user_input)
-            social_context = social.format_for_prompt(conversation_partner_name, user_input)
+            social_context = social.format_for_prompt(conversation_partner_name, user_input, label=partner_name)
             chosen_social_strategy = social.choose_social_strategy(conversation_partner_name, user_input)
             context_parts.append(f"Social model / theory-of-mind:\n{social_context}")
 
@@ -485,7 +501,7 @@ def handle_chat_interaction(
                     f"- {k}: {v}" for k, v in model.user_dossier.items()
                 )
                 context_parts.append(
-                    f"Background understanding of {conversation_partner_name}:\n{dossier_lines}\n"
+                    f"Background understanding of {partner_name}:\n{dossier_lines}\n"
                     f"Use this to inform your responses subtly — never list facts directly."
                 )
 
@@ -493,13 +509,9 @@ def handle_chat_interaction(
         if person is not None:
             needs_snap = person.get_needs_snapshot() if hasattr(person, "get_needs_snapshot") else {}
             all_emo = person.emotion_system.get_emotional_state_summary().get("emotions", {}) if hasattr(person, "emotion_system") else {}
-            for label, text in _build_subsystem_context(person, needs=needs_snap, emotions=all_emo):
+            for label, text in _build_subsystem_context(person, needs=needs_snap, emotions=all_emo,
+                                                        partner=conversation_partner_name):
                 context_parts.append(f"{label}:\n{text}")
-
-        # Social interaction tracker context (how many people met today, feelings)
-        if person is not None and getattr(person, "social_interaction_tracker", None) is not None:
-            social_day_ctx = person.social_interaction_tracker.format_for_prompt()
-            context_parts.append(f"Social interactions today:\n{social_day_ctx}")
 
         if recent_actions:
             context_parts.append(f"Recent action sequence: {' -> '.join(recent_actions)}")
@@ -643,8 +655,14 @@ Keep the response natural and in-character. Consider your current needs and how 
     return None
 
 
-def generate_return_greeting(person, llm, gap_hours: float, display_name: str) -> str:
-    """Generate a dynamic return greeting based on Jenbina's state and relationship."""
+def generate_return_greeting(person, llm, gap_hours: float, display_name: str,
+                             person_key: str | None = None) -> str:
+    """Generate a dynamic return greeting based on Jenbina's state and relationship.
+
+    Reads only this person's conversation and model, under ``person_key``
+    (``display_name`` by default); ``display_name`` is how she greets them.
+    """
+    key = person_key or display_name
     goals_str = ""
     if getattr(person, "goal_system", None) is not None:
         goals_str = person.goal_system.format_goals_for_prompt()
@@ -657,7 +675,7 @@ def generate_return_greeting(person, llm, gap_hours: float, display_name: str) -
     emotions_str = ", ".join(f"{d['name']} ({d['intensity']})" for d in emotions) if emotions else "calm"
 
     last_topic = ""
-    conv = person.conversations.get(display_name)
+    conv = person.conversations.get(key)
     accepted = [m for m in (conv.messages if conv else [])
                 if getattr(m, "message_type", "text") != BLOCKED_MESSAGE_TYPE]
     if accepted:
@@ -666,7 +684,7 @@ def generate_return_greeting(person, llm, gap_hours: float, display_name: str) -
 
     dossier_hint = ""
     if getattr(person, "social_cognition", None) is not None:
-        model = person.social_cognition.get_or_create_model(display_name)
+        model = person.social_cognition.get_or_create_model(key)
         if model.user_dossier:
             dossier_hint = f"You know this about them: {json.dumps(model.user_dossier)}"
 
@@ -720,11 +738,12 @@ Return ONLY the greeting, nothing else."""
         return f"I was worried you forgot about me... it's been {int(gap_hours / 24)} days."
 
 
-def generate_first_greeting(person, llm, display_name: str) -> str:
-    """Generate a personalized first greeting for a new user."""
+def generate_first_greeting(person, llm, display_name: str, person_key: str | None = None) -> str:
+    """Generate a personalized first greeting for a new user, from their own
+    model under ``person_key`` (``display_name`` by default)."""
     dossier_str = ""
     if getattr(person, "social_cognition", None) is not None:
-        model = person.social_cognition.get_or_create_model(display_name)
+        model = person.social_cognition.get_or_create_model(person_key or display_name)
         if model.user_dossier:
             dossier_str = json.dumps(model.user_dossier)
 

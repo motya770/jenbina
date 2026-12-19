@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Iterator
+from typing import Callable, Iterator
 from uuid import uuid4
 
 from core.auth.user_db import UserDatabase
@@ -18,6 +18,22 @@ from core.auth.user_db import UserDatabase
 # Person keys that start like this are never given to an account: they name
 # the inhabitants of her Minecraft world (core/environment/minecraft/conversation.py).
 RESERVED_KEY_PREFIX = "minecraft:"
+# A new account's person key: this prefix and the account id.
+ACCOUNT_KEY_PREFIX = "user:"
+
+
+def account_key(user_id: int) -> str:
+    """The person key a new account is given: its account id, never its name."""
+    return f"{ACCOUNT_KEY_PREFIX}{int(user_id)}"
+
+
+def address_name(user: dict | None) -> str:
+    """How she addresses an account: its display name, else "User".
+
+    Only for words in a prompt or on a page; nothing is stored under it.
+    """
+    name = user.get("display_name") if isinstance(user, dict) else None
+    return (name.strip() if isinstance(name, str) else "") or "User"
 
 
 @dataclass
@@ -307,8 +323,20 @@ class BeingStore:
         with self._connection() as conn:
             conn.execute("UPDATE being_lease SET owner = '' WHERE id = 1 AND owner = ?", (owner,))
 
-    def person_key(self, user_id: int, display_name: str | None) -> str:
-        """An account's first key is permanent, even when its name changes."""
+    def person_key(self, user_id: int, display_name: str | None = None,
+                   taken: Callable[[str], bool] | None = None) -> str:
+        """The key an account's conversation, person model, dossier and
+        insights are kept under: unique to the account and permanent.
+
+        A new account's key is made from its account id, never from its
+        name, so no one can be given another account's key or a key that
+        still holds someone's data by choosing a name. ``taken`` says whether
+        a key already holds data (the being's conversations, models or
+        insights); such a key is never given out. Keys registered before this
+        rule (made from the display name, kept distinct with a " (2)" suffix)
+        stay with their accounts. ``display_name`` is no longer used for the
+        key; it is how she addresses the person (``address_name``).
+        """
         with self._connection() as conn:
             row = conn.execute(
                 "SELECT person_key FROM being_people WHERE user_id = ?", (user_id,)
@@ -322,16 +350,12 @@ class BeingStore:
             ).fetchone()
             if row is not None:
                 return row["person_key"]
-            base = (display_name or "").strip() or f"User {user_id}"
-            if base.lower().startswith(RESERVED_KEY_PREFIX):
-                # That name space belongs to the inhabitants of her Minecraft
-                # world; an account must never share a person model with one.
-                base = f"User {user_id}"
             used = {row["person_key"] for row in conn.execute("SELECT person_key FROM being_people")}
+            base = account_key(user_id)
             key = base
             suffix = 2
-            while key in used:
-                key = f"{base} ({suffix})"
+            while key in used or (taken is not None and taken(key)):
+                key = f"{base}#{suffix}"
                 suffix += 1
             conn.execute("INSERT INTO being_people (user_id, person_key) VALUES (?, ?)", (user_id, key))
             return key

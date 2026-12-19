@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
-from core.heartbeat.store import BeingStore, make_owner_id, owner_is_dead
+from core.heartbeat.store import BeingStore, address_name, make_owner_id, owner_is_dead
 from core.timeline import EventLog, LifeEventLog, make_wake
 
 
@@ -268,11 +268,18 @@ class TestStateAndEvents(StoreTestCase):
 
 
 class TestPeople(StoreTestCase):
+    """A person key belongs to one account, forever, and never comes from a name."""
+
+    def legacy_row(self, user_id, key):
+        """A key registered before keys were made from the account id."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO being_people (user_id, person_key) VALUES (?, ?)", (user_id, key))
+
     def test_key_is_fixed_per_user_whatever_the_name_becomes(self):
-        self.assertEqual(self.store.person_key(1, "Alex"), "Alex")
-        self.assertEqual(self.store.person_key(1, "Alexander"), "Alex")
-        self.assertEqual(self.store.person_key(1, None), "Alex")
-        self.assertEqual(BeingStore(self.db_path).people(), {1: "Alex"})
+        self.assertEqual(self.store.person_key(1, "Alex"), "user:1")
+        self.assertEqual(self.store.person_key(1, "Alexander"), "user:1")
+        self.assertEqual(self.store.person_key(1, None), "user:1")
+        self.assertEqual(BeingStore(self.db_path).people(), {1: "user:1"})
 
     def test_an_account_cannot_take_the_key_of_someone_in_her_minecraft_world(self):
         # Inhabitants of her Minecraft world are known as "minecraft:<name>".
@@ -281,45 +288,61 @@ class TestPeople(StoreTestCase):
         self.assertEqual(self.store.person_key(7, "anything"), key)
         self.assertFalse(self.store.person_key(8, "  MineCraft:Tobin ").lower().startswith("minecraft:"))
 
-    def test_same_display_name_gets_a_distinct_key(self):
-        self.assertEqual(self.store.person_key(1, "Alex"), "Alex")
-        self.assertEqual(self.store.person_key(2, "Alex"), "Alex (2)")
-        self.assertEqual(self.store.person_key(3, "Alex"), "Alex (3)")
-        self.assertEqual(self.store.people(), {1: "Alex", 2: "Alex (2)", 3: "Alex (3)"})
+    def test_two_accounts_with_one_display_name_get_their_own_keys(self):
+        self.assertEqual(self.store.person_key(1, "Alex"), "user:1")
+        self.assertEqual(self.store.person_key(2, "Alex"), "user:2")
+        self.assertEqual(self.store.person_key(3, "Alex"), "user:3")
+        self.assertEqual(self.store.people(), {1: "user:1", 2: "user:2", 3: "user:3"})
 
-    def test_missing_name_falls_back_to_the_user_id(self):
-        self.assertEqual(self.store.person_key(4, "  "), "User 4")
-        self.assertEqual(self.store.person_key(5, None), "User 5")
-        self.assertEqual(self.store.person_key(6, "  Taylor  "), "Taylor")
-
-    def test_no_email_ever_reaches_a_key(self):
+    def test_no_name_or_email_ever_reaches_a_key(self):
         accounts = [
             {"id": 1, "display_name": "Alex", "email": "private.one@example.com"},
             {"id": 2, "display_name": "Alex", "email": "private.two@example.com"},
             {"id": 3, "display_name": None, "email": "private.three@example.com"},
+            {"id": 4, "display_name": "  ", "email": "private.four@example.com"},
         ]
         keys = [self.store.person_key(user["id"], user["display_name"]) for user in accounts]
-        self.assertEqual(keys, ["Alex", "Alex (2)", "User 3"])
+        self.assertEqual(keys, ["user:1", "user:2", "user:3", "user:4"])
         for user in accounts:
             self.assertNotIn(user["email"].split("@")[0], " ".join(keys))
+        self.assertNotIn("Alex", " ".join(keys))
 
     def test_known_user_lookup_takes_no_write_lock(self):
         self.store.person_key(1, "Alex")
         blocker = sqlite3.connect(self.db_path)
         blocker.execute("BEGIN IMMEDIATE")
         try:
-            self.assertEqual(self.store.person_key(1, "Alexander"), "Alex")
+            self.assertEqual(self.store.person_key(1, "Alexander"), "user:1")
         finally:
             blocker.rollback()
             blocker.close()
 
-    def test_literal_names_cannot_take_another_accounts_key(self):
-        self.store.person_key(1, "Alex")
-        self.store.person_key(2, "Alex (2)")
-        self.store.person_key(4, "Alex (4)")
-        self.assertEqual(self.store.person_key(3, "Alex"), "Alex (3)")
-        self.assertEqual(self.store.person_key(5, "Alex"), "Alex (5)")
-        self.assertEqual(len(set(self.store.people().values())), 5)
+    def test_legacy_name_keys_stay_with_their_accounts(self):
+        # Before keys came from the account id they came from the display
+        # name, made distinct with a suffix. Those rows keep resolving to the
+        # same account, and a name can never reach one of them again.
+        self.legacy_row(1, "Alex")
+        self.legacy_row(2, "Alex (2)")
+        self.assertEqual(self.store.person_key(1, "Somebody else"), "Alex")
+        self.assertEqual(self.store.person_key(2, "Alex"), "Alex (2)")
+        self.assertEqual(self.store.person_key(3, "Alex"), "user:3")
+        self.assertEqual(self.store.person_key(4, "Alex (2)"), "user:4")
+        self.assertEqual(self.store.people(), {1: "Alex", 2: "Alex (2)", 3: "user:3", 4: "user:4"})
+
+    def test_a_key_held_by_another_account_or_by_any_data_is_never_given_out(self):
+        # A legacy account whose display name was literally "user:5".
+        self.legacy_row(2, "user:5")
+        self.assertEqual(self.store.person_key(5, "Eve"), "user:5#2")
+        # Her state still holds something under "user:6" (say, from an older
+        # save): a new account 6 must not inherit it.
+        held = {"user:6", "user:6#2"}
+        self.assertEqual(self.store.person_key(6, "Eve", taken=held.__contains__), "user:6#3")
+        self.assertEqual(len(set(self.store.people().values())), 3)
+
+    def test_address_name_is_the_display_name_and_never_the_email(self):
+        self.assertEqual(address_name({"id": 3, "display_name": "  Taylor  ", "email": "t@x.y"}), "Taylor")
+        self.assertEqual(address_name({"id": 3, "display_name": None, "email": "t@x.y"}), "User")
+        self.assertEqual(address_name(None), "User")
 
 
 if __name__ == "__main__":

@@ -29,13 +29,14 @@ class TestOutreachTypes(unittest.TestCase):
         st.session_state = _FakeSessionState()
         host = MagicMock()
         user = {"id": 2, "display_name": "Bob"}
-        turn = ChatTurn("Bob (2)", 2, False, {}, [], MagicMock())
+        turn = ChatTurn("user:2", 2, False, {}, [], MagicMock(), "Bob")
         host.greeting_turn.return_value = nullcontext(turn)
         llm = MagicMock()
         chat_ui.ensure_greeting(host, user, llm)
         host.greeting_turn.assert_called_once_with(user)
-        check.assert_called_once_with(host.person, llm, "Bob (2)")
-        host.person.send_message.assert_called_once_with("Bob (2)", "You're back!", "greeting")
+        # Kept under the account's key; greeted by name.
+        check.assert_called_once_with(host.person, llm, "user:2", display_name="Bob")
+        host.person.send_message.assert_called_once_with("user:2", "You're back!", "greeting")
 
     @patch("core.ui.chat.check_return_greeting")
     @patch("core.ui.chat.st")
