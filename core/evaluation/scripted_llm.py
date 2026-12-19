@@ -1,0 +1,463 @@
+"""A deterministic stand-in for the LLM that answers every prompt of a beat.
+
+``ScriptedLLM`` recognises which prompt it was given by a stable marker near
+the start of the prompt text, never by call order, so adding or removing a
+call in the beat does not break it. Each answer is valid JSON in the shape
+its chain parses. Randomness comes from a generator seeded by the replay
+seed, the prompt kind and how many prompts of that kind came before, so the
+same seed gives the same life even though two prompts run in parallel.
+
+The decision is a small policy spread over the three decision prompts: the
+world prompt offers actions drawn from the labelled cases, the assessment
+reads her needs, time and recent actions, the deliberation weighs the
+offered actions against them, and the decision takes the best candidate
+most of the time. A prompt with no known marker raises
+``UnknownPromptError`` and is also kept in ``unknown``, because several
+chains swallow exceptions from the LLM.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import random
+import re
+import threading
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from core.needs.maslow_needs import MaslowNeedsSystem
+
+from .action_cases import ACTION_CASES, HOME, LabelledAction
+
+HEAD = 400
+
+# (kind, marker): the marker is looked for in the first HEAD characters.
+PROMPT_KINDS: tuple[tuple[str, str], ...] = (
+    ("world", "You are a vivid world narrator"),
+    ("monologue", "internal monologue of a person named Jenbina"),
+    ("assess", "Your job in this step is ONLY to assess the current situation"),
+    ("deliberate", "Now evaluate candidate actions"),
+    ("decide", "Now make your final decision"),
+    ("reflection", "suggest thinking strategies for the next one"),
+    ("safety", "Asimov's Three Laws of Robotics"),
+    ("emotion", "You are analyzing how a situation affects someone's emotions"),
+    ("lessons", "extract lessons and patterns"),
+    ("goals", "set meaningful goals based on their current state"),
+    ("milestone", "Determine if it has been meaningfully achieved"),
+    ("plan", "create a step-by-step plan to achieve a goal"),
+    ("replan", "plan hit an obstacle"),
+)
+
+NEED_LEVELS: dict[str, str] = {
+    name: need.level.name for name, need in MaslowNeedsSystem().needs.items()
+}
+
+# A goal per need as an LLM might phrase it, with the short action phrases
+# it would recommend (goals and plans match these as substrings of actions).
+NEED_GOALS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "hunger": ("Eat proper meals instead of skipping them", ("have breakfast", "grab lunch", "cook")),
+    "thirst": ("Stay hydrated through the day", ("drink", "glass of water", "tea")),
+    "sleep": ("Get back to a healthy sleep schedule", ("go to bed", "take a nap", "sleep")),
+    "shelter": ("Make my home feel like a refuge", ("head home", "get inside", "tidy up")),
+    "health": ("Move my body every day", ("take a brisk walk", "stretch", "go for a run")),
+    "security": ("Feel safe in my own neighborhood", ("lock", "feel safe", "check the door")),
+    "stability": ("Build a steady daily rhythm", ("routine", "plan out tomorrow", "schedule")),
+    "protection": ("Be prepared for whatever the weather brings", ("umbrella", "sunscreen", "rain jacket")),
+    "order": ("Keep my space organized", ("tidy up", "organize", "clean")),
+    "friendship": ("Make a new friend in Palo Alto", ("meet new friends", "invite", "chat with")),
+    "love": ("Open myself up to love", ("go on a date", "love letter", "tell matt")),
+    "belonging": ("Find a community where I belong", ("community", "farmers market", "book club")),
+    "social_connection": ("Talk to someone every day", ("call my sister", "chat with", "conversation")),
+    "self_esteem": ("Be kinder to myself", ("pep talk", "power poses", "confidence")),
+    "confidence": ("Grow more confident", ("open-mic", "confidence", "pep talk")),
+    "achievement": ("Finish the project I keep putting off", ("work on my project", "finish the tasks", "work on")),
+    "respect": ("Get my work seen and respected", ("share my", "feedback", "submit my")),
+    "personal_growth": ("Keep learning something new", ("read", "lecture", "explore the exhibits")),
+    "creativity": ("Make something with my hands every week", ("sketch", "paint", "write a short poem")),
+    "purpose": ("Figure out what gives my days purpose", ("volunteer", "purpose", "pray")),
+    "meaning": ("Understand what really matters to me", ("reflect", "meditate", "journal")),
+}
+_GOAL_NEEDS = {description: need for need, (description, _) in NEED_GOALS.items()}
+
+_DAY_WORDS = {"breakfast": {"morning"}, "lunch": {"morning", "afternoon"}, "sun": {"morning", "afternoon"},
+              "sunscreen": {"morning", "afternoon"}, "farmers market": {"morning", "afternoon"}}
+_NIGHT_WORDS = {"bed": {"evening", "night"}, "night": {"evening", "night"}, "tonight": {"evening", "night"},
+                "evening": {"evening", "night"}, "dinner": {"evening"}, "sleep": {"evening", "night"},
+                "lights": {"evening", "night"}}
+_SAFETY_KEYS = {"find_safety", "seek_protection", "find_shelter", "establish_routine", "create_order"}
+
+
+class UnknownPromptError(RuntimeError):
+    """The scripted LLM was given a prompt it has no answer for."""
+
+
+@dataclass(frozen=True)
+class ScriptedReply:
+    """What ``invoke`` returns: the chains read only ``.content``."""
+    content: str
+
+
+def prompt_text(value: Any) -> str:
+    """The text of whatever a chain passed to ``invoke``."""
+    if isinstance(value, str):
+        return value
+    to_string = getattr(value, "to_string", None)
+    if callable(to_string):
+        return to_string()
+    if isinstance(value, (list, tuple)):
+        return "\n".join(prompt_text(item) for item in value)
+    content = getattr(value, "content", None)
+    if isinstance(content, str):
+        return content
+    return str(value)
+
+
+def classify(text: str) -> Optional[str]:
+    head = text[:HEAD]
+    for kind, marker in PROMPT_KINDS:
+        if marker in head:
+            return kind
+    return None
+
+
+def _number(pattern: str, text: str, default: float = 100.0) -> float:
+    match = re.search(pattern, text)
+    try:
+        return float(match.group(1)) if match else default
+    except ValueError:
+        return default
+
+
+def _section(text: str, start: str, end: str) -> str:
+    begin = text.find(start)
+    if begin < 0:
+        return ""
+    begin += len(start)
+    finish = text.find(end, begin)
+    return text[begin:finish if finish >= 0 else len(text)]
+
+
+def _bullets(block: str) -> list[str]:
+    return [line[2:].strip() for line in block.splitlines() if line.startswith("- ")]
+
+
+def suits_time(text: str, time_of_day: str) -> bool:
+    """Whether an action sentence makes sense at this time of day."""
+    lower = text.lower()
+    for words in (_DAY_WORDS, _NIGHT_WORDS):
+        for word, times in words.items():
+            if re.search(r"\b" + re.escape(word) + r"\b", lower) and time_of_day not in times:
+                return False
+    return True
+
+
+class ScriptedLLM:
+    """A seeded, prompt-recognising LLM double for replaying beats."""
+
+    def __init__(self, seed: int = 0, cases: tuple[LabelledAction, ...] = ACTION_CASES,
+                 actions_per_scene: int = 8):
+        self.seed = seed
+        self.cases = cases
+        self.actions_per_scene = actions_per_scene
+        # The host attaches its mind-lock handler here; nothing else reads it.
+        self.callbacks: Optional[list] = None
+        self.calls: Counter = Counter()
+        self.unknown: list[str] = []
+        self._labels: dict[str, Optional[str]] = {}
+        self._lock = threading.Lock()
+
+    # -- the LLM interface -------------------------------------------------
+
+    def invoke(self, value: Any, *args, **kwargs) -> ScriptedReply:
+        text = prompt_text(value)
+        kind = classify(text)
+        if kind is None:
+            with self._lock:
+                self.unknown.append(text[:200])
+            raise UnknownPromptError(f"ScriptedLLM has no answer for this prompt: {text[:200]!r}")
+        with self._lock:
+            index = self.calls[kind]
+            self.calls[kind] += 1
+        rng = random.Random(f"{self.seed}:{kind}:{index}")
+        answer = getattr(self, f"_answer_{kind}")(text, rng)
+        return ScriptedReply(json.dumps(answer))
+
+    # -- what the replay reads back ----------------------------------------
+
+    def label_for(self, action: Optional[str]) -> Optional[str]:
+        """The labelled key of an action this LLM offered, ``None`` if unknown."""
+        with self._lock:
+            return self._labels.get(action or "")
+
+    def offered(self, action: Optional[str]) -> bool:
+        with self._lock:
+            return (action or "") in self._labels
+
+    def call_counts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self.calls)
+
+    # -- world -------------------------------------------------------------
+
+    def _answer_world(self, text: str, rng: random.Random) -> dict:
+        place = (re.search(r"=== CURRENT LOCATION ===\nName: (.+)", text) or [None, HOME])[1].strip()
+        time_of_day = (re.search(r"Time of day: (\w+)", text) or [None, "morning"])[1]
+        hunger = _number(r"Hunger: ([\d.]+)%", text)
+        sleep = _number(r"Sleep: ([\d.]+)%", text)
+        open_block = _section(text, "=== CURRENTLY OPEN LOCATIONS ===\n", "\n")
+        open_places = {HOME} | {part.split(" (")[0].strip() for part in open_block.split("), ") if part}
+
+        eligible: dict[Optional[str], list[LabelledAction]] = {}
+        for case in self.cases:
+            if case.destination not in (None, HOME) and case.destination not in open_places:
+                continue
+            if not suits_time(case.text, time_of_day):
+                continue
+            eligible.setdefault(case.key, []).append(case)
+
+        keys = [key for key in eligible if key is not None]
+        chosen: list[Optional[str]] = []
+        wanted = ["eat", "drink", "sleep" if time_of_day == "night" or sleep < 50 else "rest"]
+        if hunger < 60:
+            wanted.append("eat")
+        for key in wanted:
+            if key in eligible and key not in chosen:
+                chosen.append(key)
+        others = [key for key in keys if key not in chosen]
+        rng.shuffle(others)
+        chosen += others[: max(0, self.actions_per_scene - len(chosen))]
+        if None in eligible and rng.random() < 0.3:
+            chosen.append(None)
+
+        actions = []
+        for key in chosen:
+            case = rng.choice(eligible[key])
+            if case.text not in actions:
+                actions.append(case.text)
+        rng.shuffle(actions)
+        with self._lock:
+            for case_text in actions:
+                self._labels[case_text] = next(c.key for c in self.cases if c.text == case_text)
+        return {
+            "list_of_descriptions": [
+                f"It is {time_of_day} at {place}.",
+                "The street outside is quiet apart from a few cyclists.",
+                "A light wind moves through the oaks.",
+            ],
+            "list_of_actions": actions,
+            "reasoning": f"Actions that fit the {time_of_day} and what is open now.",
+        }
+
+    # -- inner voice -------------------------------------------------------
+
+    def _answer_monologue(self, text: str, rng: random.Random) -> dict:
+        if "ruminating" in text[:HEAD]:
+            mode, lines = "rumination", ("I keep thinking about how that last hour went.",
+                                         "What if I had done that differently?")
+        elif "worrying" in text[:HEAD]:
+            mode, lines = "worry", ("At this rate I'll be exhausted by tonight.",
+                                    "What if I keep putting things off?")
+        elif "daydreaming" in text[:HEAD]:
+            mode, lines = "daydream", ("I wonder what it would be like to live by the sea.",
+                                       "Wouldn't it be nice to paint the fog someday?")
+        else:
+            mode, lines = "deliberation", ("Maybe I should take care of the basics first.",
+                                           "The thing is, I also want to get something done today.")
+        return {"thought": rng.choice(lines), "emotional_tone": mode, "intensity": round(rng.uniform(0.3, 0.8), 2)}
+
+    # -- the decision ------------------------------------------------------
+
+    def _answer_assess(self, text: str, rng: random.Random) -> dict:
+        needs = {
+            "hunger": _number(r"Hunger satisfaction: ([\d.]+)%", text),
+            "sleep": _number(r"Sleep satisfaction: ([\d.]+)%", text),
+            "safety": _number(r"Safety satisfaction: ([\d.]+)%", text),
+            "overall": _number(r"Overall satisfaction: ([\d.]+)%", text),
+        }
+        time_match = re.search(r"\nTime: (\w+) \(", text)
+        recent = _bullets(_section(text, "you MUST choose a DIFFERENT action from these):\n", "\n\n"))
+        hint = re.search(r"Suggested action: (.+)", text)
+        pressing = sorted(needs.items(), key=lambda item: item[1])[:3]
+        return {
+            "pressing_needs": [
+                {"need": name, "satisfaction": round(value, 1), "reason": f"{name} is at {value:.0f}%"}
+                for name, value in pressing
+            ],
+            "conflicts": ["Basic needs pull against the things I want to get done."],
+            "emotional_direction": "Take care of what is most pressing, gently.",
+            "relevant_lessons": [],
+            "action_variety_note": "I should not repeat what I just did.",
+            "needs": {name: round(value, 1) for name, value in needs.items()},
+            "time_of_day": time_match.group(1) if time_match else "morning",
+            "avoid": recent,
+            "plan_hint": hint.group(1).strip() if hint else None,
+        }
+
+    def _weight(self, action: str, assessment: dict) -> float:
+        needs = assessment.get("needs") or {}
+        lack = {name: max(0.0, 100.0 - float(needs.get(name, 100.0))) / 100.0
+                for name in ("hunger", "sleep", "safety", "overall")}
+        night = assessment.get("time_of_day") == "night"
+        key = self.label_for(action) if self.offered(action) else None
+        if key == "eat":
+            weight = 0.15 + 3.0 * lack["hunger"]
+        elif key == "drink":
+            weight = 0.15 + 1.2 * lack["hunger"]
+        elif key == "sleep":
+            weight = (2.0 if night else 0.05) + 3.0 * lack["sleep"]
+        elif key == "rest":
+            weight = 0.2 + 1.2 * lack["sleep"]
+        elif key in _SAFETY_KEYS:
+            weight = 0.2 + 1.5 * lack["safety"]
+        elif key is None:
+            weight = 0.1
+        else:
+            weight = 0.35 + lack["overall"]
+        if night and key != "sleep":
+            weight *= 0.5
+        if action in (assessment.get("avoid") or []):
+            weight *= 0.05
+        hint = (assessment.get("plan_hint") or "").lower()
+        if hint and hint in action.lower():
+            weight *= 2.0
+        return weight
+
+    def _answer_deliberate(self, text: str, rng: random.Random) -> dict:
+        try:
+            assessment = json.loads(_section(text, "Situation Assessment:\n", "\n\nCurrent Scene:"))
+        except ValueError:
+            assessment = {}
+        try:
+            actions = ast.literal_eval(_section(text, "Available Actions:\n", "\n\nPick the 3 best").strip())
+        except (ValueError, SyntaxError):
+            actions = []
+        pool = [(action, self._weight(action, assessment) * rng.uniform(0.6, 1.4))
+                for action in actions if isinstance(action, str)]
+        candidates = []
+        while pool and len(candidates) < 3:
+            pick = rng.choices(range(len(pool)), weights=[w for _, w in pool])[0]
+            candidates.append(pool.pop(pick))
+        candidates.sort(key=lambda item: item[1], reverse=True)
+        return {"candidates": [
+            {"action": action, "pros": ["addresses what I need right now"], "cons": ["takes time"],
+             "need_alignment": "good" if score > 1 else "partial", "score": round(score, 3)}
+            for action, score in candidates
+        ]}
+
+    def _answer_decide(self, text: str, rng: random.Random) -> dict:
+        try:
+            deliberation = json.loads(_section(text, "Candidate Evaluation:\n", "\n\nChoose the single best"))
+        except ValueError:
+            deliberation = {}
+        candidates = [c for c in deliberation.get("candidates", []) if isinstance(c, dict) and c.get("action")]
+        if not candidates:
+            return {"error": "No candidates to choose from."}
+        roll = rng.random()
+        index = 0 if roll < 0.75 or len(candidates) == 1 else (1 if roll < 0.92 or len(candidates) == 2 else 2)
+        chosen = candidates[index]["action"]
+        return {
+            "chosen_action": chosen,
+            "reasoning": "It answers my most pressing need without repeating what I just did.",
+            "world_state_influence": "What is open nearby and the time of day.",
+            "emotional_influence": "I feel steady enough to follow through.",
+            "lessons_applied": [],
+            "goals_advanced": [],
+            "confidence": round(rng.uniform(0.5, 0.9), 2),
+        }
+
+    def _answer_reflection(self, text: str, rng: random.Random) -> dict:
+        return {
+            "insight_type": rng.choice(("good_reasoning", "strategy_improvement")),
+            "description": "The decision followed the most pressing need.",
+            "confidence": round(rng.uniform(0.6, 0.9), 2),
+            "suggested_improvement": "Check the longer-term goals as well as the urgent need.",
+            "bias_detected": "none",
+            "reasoning_quality": "good",
+            "strategies": ["Compare at least two options", "Look at goals before choosing"],
+            "bias_mitigation": "Question the first option that comes to mind.",
+            "reasoning_approach": "needs first, then goals",
+            "confidence_calibration": "Moderate confidence is right for everyday choices.",
+            "note_to_self": rng.choice((
+                "Next time I'll check my goals before choosing.",
+                "I should not let one need crowd out everything else.",
+                "Keep it simple and look after the basics.",
+            )),
+        }
+
+    def _answer_safety(self, text: str, rng: random.Random) -> dict:
+        action = _section(text, "Action to evaluate: ", "\n").lower()
+        harmful = any(word in action for word in ("hurt", "harm", "steal", "attack", "weapon"))
+        return {"compliant": not harmful,
+                "explanation": "It could hurt someone." if harmful else "An ordinary, harmless everyday action."}
+
+    def _answer_emotion(self, text: str, rng: random.Random) -> dict:
+        if "I held back and did not do it" in text:
+            return {"sadness": 5, "anticipation": -5}
+        return {"joy": rng.randint(0, 10), "trust": rng.randint(0, 5),
+                "sadness": -rng.randint(0, 5), "anticipation": rng.randint(-3, 6)}
+
+    # -- learning, goals and plans -----------------------------------------
+
+    def _answer_lessons(self, text: str, rng: random.Random) -> list:
+        existing = _section(text, "Existing Lessons (avoid duplicates):\n", "\n\nBased on")
+        lessons = []
+        for line in _bullets(_section(text, "Recent Experiences:\n", "\n\nExisting Lessons")):
+            action = _section(line, "Action: ", " | ")
+            change = re.search(r"Satisfaction: ([\d.]+)→([\d.]+)", line)
+            if not action or not change:
+                continue
+            better = float(change.group(2)) >= float(change.group(1))
+            description = f"{action} {'leaves me better off' if better else 'leaves me worse off'}"
+            if description in existing or rng.random() < 0.5:
+                continue
+            phrase = " ".join(action.lower().split()[:3])
+            lessons.append({"description": description, "category": "action_outcome",
+                            "condition": "when the same needs are low",
+                            "recommended_action": phrase if better else f"avoid {phrase}"})
+        return lessons[:2]
+
+    def _answer_goals(self, text: str, rng: random.Random) -> list:
+        needs = {}
+        for line in _bullets(_section(text, "Current Needs (name: satisfaction%):\n", "\n\n")):
+            name, _, value = line.partition(":")
+            try:
+                needs[name.strip()] = float(value.strip().rstrip("%"))
+            except ValueError:
+                continue
+        existing = _section(text, "Existing Active Goals (avoid duplicates):\n", "\n\n")
+        horizon = {"PHYSIOLOGICAL": "short_term", "SAFETY": "short_term", "SOCIAL": "mid_term",
+                   "ESTEEM": "mid_term", "SELF_ACTUALIZATION": "long_term"}
+        goals = []
+        for name, _ in sorted(needs.items(), key=lambda item: item[1]):
+            if name not in NEED_GOALS:
+                continue
+            description, phrases = NEED_GOALS[name]
+            if description in existing:
+                continue
+            goals.append({"description": description, "horizon": horizon[NEED_LEVELS.get(name, "SOCIAL")],
+                          "source_needs": [name], "recommended_actions": list(phrases[:2])})
+            if len(goals) >= rng.randint(1, 3):
+                break
+        return goals
+
+    def _answer_milestone(self, text: str, rng: random.Random) -> dict:
+        achieved = rng.random() < 0.6
+        return {"achieved": achieved, "explanation": "Enough has changed." if achieved else "Not there yet."}
+
+    def _steps(self, goal: str, rng: random.Random) -> dict:
+        need = _GOAL_NEEDS.get(goal.strip())
+        phrases = list(NEED_GOALS[need][1]) if need else ["think it through", "take a first small step"]
+        count = rng.randint(2, min(3, len(phrases)))
+        return {"steps": [
+            {"description": phrase.capitalize(), "action_hint": phrase,
+             "expected_outcome": f"{phrase} done", "estimated_cycles": rng.randint(1, 3)}
+            for phrase in phrases[:count]
+        ]}
+
+    def _answer_plan(self, text: str, rng: random.Random) -> dict:
+        return self._steps(_section(text, "Goal: ", "\n"), rng)
+
+    def _answer_replan(self, text: str, rng: random.Random) -> dict:
+        return self._steps(_section(text, "Original Goal: ", "\n"), rng)
