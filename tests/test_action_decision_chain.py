@@ -28,7 +28,7 @@ class TestPromptTemplates(unittest.TestCase):
             "overall_satisfaction", "emotional_state", "world_state_info",
             "current_plan_step", "learned_lessons", "current_goals",
             "working_memory", "inner_monologue", "self_narrative",
-            "curiosity_context", "recent_actions", "self_reflection",
+            "curiosity_context", "recent_actions", "self_reflection", "remembered",
         }
         self.assertEqual(set(ASSESS_PROMPT.input_variables), expected_vars)
 

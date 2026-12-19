@@ -374,7 +374,7 @@ class TestMetaCognitiveActionChain(unittest.TestCase):
         seen = {}
 
         def action_chain(person, world_description, llm, world_state, recent_actions=None, self_reflection=None,
-                         destinations=None):
+                         destinations=None, remembered=None):
             seen["self_reflection"] = self_reflection
             seen["destinations"] = destinations
             return dict(decision)

@@ -21,11 +21,12 @@ def decision_confidence(decision) -> float:
     return min(1.0, max(0.0, value))
 
 
-def create_meta_cognitive_action_chain(llm, person, world_description, meta_cognitive_system: MetaCognitiveSystem, world_state: Optional[WorldState] = None, recent_actions=None, destinations=None):
+def create_meta_cognitive_action_chain(llm, person, world_description, meta_cognitive_system: MetaCognitiveSystem, world_state: Optional[WorldState] = None, recent_actions=None, destinations=None, remembered=None):
     """Enhanced action decision with meta-cognitive monitoring.
 
     ``destinations`` are the places the decision may name (the described
-    world's by default; a real world passes none).
+    world's by default; a real world passes none). ``remembered`` is what
+    she recalls of her own life, given to the assess step.
     """
 
     # Get original decision with world state information. What she noticed
@@ -34,7 +35,7 @@ def create_meta_cognitive_action_chain(llm, person, world_description, meta_cogn
     original_decision = action_chain(
         person, world_description, llm, world_state, recent_actions=recent_actions,
         self_reflection=meta_cognitive_system.format_reflection_for_prompt(),
-        destinations=destinations,
+        destinations=destinations, remembered=remembered,
     )
 
     chosen = original_decision.get("chosen_action") if isinstance(original_decision, dict) else None

@@ -22,6 +22,7 @@ from core.heartbeat.rhythm import (
     RhythmConfig, Situation, Step, beats_today, decide, lost_time, next_beat_at,
 )
 from core.heartbeat.store import BeingStore, make_owner_id
+from core.memory.autobiography import Autobiography, life_day, day_start, look_back, make_day_review
 from core.person.person import Person
 from core.simulation_runner import run_single_iteration_headless
 from core.timeline import LifeEventLog, format_duration, make_body, make_gap, make_sleep, make_wake
@@ -176,6 +177,9 @@ class JenbinaHost:
         self.person: Person
         self.situation = Situation.fresh(clock())
         self.event_log = LifeEventLog(store)
+        # Her memory of her own life: read from her life events, with one
+        # summary per day kept in the store.
+        self.autobiography = Autobiography(self.event_log, store, clock=clock)
         self.lock = threading.RLock()
         self.hosting = False
         self.debug_iterations = []
@@ -198,6 +202,11 @@ class JenbinaHost:
         self._pending_gap = None
         # Set under the mind lock; she is logged out once it has been let go.
         self._leave_asked = False
+        # (day, until) of a day to look back on, asked for under the mind lock
+        # and done once it has been let go (see _look_back_if_asked).
+        self._look_back_asked = None
+        # A sleepless being looks back once per day at the day boundary.
+        self._boundary_day_tried = None
 
     def _watch(self, llm) -> None:
         """Attach the lock-releasing callback to an LLM the beats use."""
@@ -245,6 +254,7 @@ class JenbinaHost:
                 self.store.release_lease(self.owner)
                 raise
             self.person = person
+            self.person.autobiography = self.autobiography
             self.situation = situation
             self._restore_reflection()
             self.debug_iterations = []
@@ -380,6 +390,7 @@ class JenbinaHost:
             return self._tick()
         finally:
             self._leave_world_if_asked()
+            self._look_back_if_asked()
 
     def _tick(self) -> Step:
         try:
@@ -389,6 +400,8 @@ class JenbinaHost:
                 now = self.clock()
                 try:
                     self._check_lost_time(now)
+                    if not self.config.sleep_enabled:
+                        self._ask_look_back_at_day_boundary(now)
                     collapsed = self.person.maslow_needs.collapsed
                     if not collapsed and self._take_step_request(now):
                         self._beat(now)
@@ -431,6 +444,7 @@ class JenbinaHost:
                 # can stop in the middle of one; she must not act after that.
                 "still_hosting": lambda: self.hosting,
                 "proactive_target": choose_outreach_target(self.person, self.store.people(), now),
+                "clock": self.clock,
             }
             result = self.iteration_fn(
                 person=self.person, llm_json_mode=self.llm_json_mode,
@@ -560,7 +574,46 @@ class JenbinaHost:
         s.phase = ASLEEP
         s.last_sleep_tick_at = now
         s.interrupted_sleep_started_at = s.woken_by_message_at = None
+        # Asleep, she looks back on her day: after the mind lock is let go,
+        # so the LLM call it takes can neither delay her sleep nor a message.
+        self._look_back_asked = (life_day(now), now)
         self.save()
+
+    def _ask_look_back_at_day_boundary(self, now: datetime) -> None:
+        """A being kept awake (JENBINA_DISABLE_SLEEP=1) looks back on each day
+        once, at the first pass after it ended (04:00)."""
+        yesterday = life_day(day_start(life_day(now)) - timedelta(seconds=1))
+        if self._boundary_day_tried != yesterday:
+            self._boundary_day_tried = yesterday
+            self._look_back_asked = (yesterday, day_start(life_day(now)))
+
+    def _look_back_if_asked(self) -> None:
+        """Summarise a day she was asked to look back on, holding no lock
+        while the LLM answers. Any failure is logged and the day's episodes
+        are carried into the next summary; it never stops her heart."""
+        asked, self._look_back_asked = self._look_back_asked, None
+        if asked is None or not self.hosting:
+            return
+        day, until = asked
+        try:
+            pending = self.autobiography.pending_day(day, until)
+            if pending is None:
+                return
+            summary = look_back(pending, self.llm_json_mode, self.clock())
+        except Exception as err:  # noqa: BLE001 - looking back must never break her life
+            logger.warning("Jenbina could not look back on %s; it will be part of the next summary: %s", day, err)
+            return
+        if summary is None:
+            logger.warning("Jenbina's look back on %s had no usable summary; trying again next time.", day)
+            return
+        with self.lock:
+            if not self.hosting or not self.autobiography.keep(summary, owner=self.owner):
+                return
+            self._record(make_day_review(summary), self.clock())
+            narrative = getattr(self.person, "self_narrative", None)
+            if narrative is not None and summary.learned:
+                narrative.integrate_reflection(summary.learned)
+            self.save()
 
     def _sleep_tick(self, now: datetime) -> None:
         s = self.situation
@@ -681,6 +734,7 @@ class JenbinaHost:
             return self._step_once()
         finally:
             self._leave_world_if_asked()
+            self._look_back_if_asked()
 
     def _step_once(self) -> str:
         with self.lock:

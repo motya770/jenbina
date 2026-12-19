@@ -419,6 +419,33 @@ def resolve_destination(decision) -> str | None:
     return resolve_consequences(decision).destination
 
 
+def moment_query(world_ctx: dict, needs: dict, goals: list, plan_step) -> str:
+    """What this moment is about, as a recall query: her place and time of
+    day, her three lowest needs, her active goals and the current plan step."""
+    parts = [str(world_ctx.get("location") or ""), str(world_ctx.get("time_of_day") or "")]
+    lowest = sorted((needs or {}).items(), key=lambda item: item[1])[:3]
+    parts += [str(name).replace("_", " ") for name, _ in lowest]
+    parts += [str(goal.get("description") or "") for goal in goals or [] if isinstance(goal, dict)]
+    if isinstance(plan_step, dict):
+        parts.append(str(plan_step.get("description") or ""))
+    return " ".join(part for part in parts if part)
+
+
+def remember_moment(person, now: datetime, query: str):
+    """``(text, episodes recalled, seconds)`` of what she remembers now;
+    ``(None, 0, seconds)`` without a memory or when recall fails. No LLM."""
+    memory = getattr(person, "autobiography", None)
+    if memory is None:
+        return None, 0, 0.0
+    started = time.perf_counter()
+    try:
+        text, count = memory.beat_section(query, now)
+    except Exception as err:  # noqa: BLE001 - a memory failure must not stop a beat
+        logger.warning("Recalling her own days failed; she decides without them: %s", err)
+        return None, 0, time.perf_counter() - started
+    return text, count, time.perf_counter() - started
+
+
 def credit_completed_plan(plan, goal_system, amount=0.3):
     """Finishing a plan advances the goal it was made for, once. Returns the goal."""
     if plan is None or goal_system is None or getattr(plan, "goal_id", None) is None:
@@ -456,7 +483,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             BeatAbandoned instead of acting in a real world), world_state_factory
             (callable taking person_location and returning a WorldState, used
             instead of create_comprehensive_world_state; an evaluation replay
-            passes one that reads its simulated clock). Without an event_log,
+            passes one that reads its simulated clock), clock (callable giving
+            "now" for recalling her own days; datetime.now by default). Without an event_log,
             user_db and user_id provide the legacy event-log fallback.
 
     Returns:
@@ -464,8 +492,10 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         state_response, person_dict, world_summary, iteration_duration,
         satisfaction_delta, matched_action, fell_asleep, proactive_sent_to,
         world_outcome (``None`` without a world provider), safety_check (the
-        verdict taken before acting) and held_back (True when that verdict
-        stopped her: nothing was done and ``matched_action`` is ``None``).
+        verdict taken before acting), held_back (True when that verdict
+        stopped her: nothing was done and ``matched_action`` is ``None``),
+        recalled_episodes and recall_seconds (what she remembered before
+        deciding, and how long recalling it took).
 
     Raises:
         BeatFailed: the decision had no usable chosen action. Nothing is
@@ -590,6 +620,13 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         person.working_memory.add_note(body_line, cycles=1)
 
     wm_text = person.working_memory.format_for_prompt()
+
+    # What she remembers of her own life, called up by what this moment is
+    # about. Read from her life events only; no LLM call.
+    clock = context.get("clock") or datetime.now
+    remembered, recalled_count, recall_seconds = remember_moment(
+        person, clock(), moment_query(world_ctx_wm, needs_before, active_goals_data, active_plan_step),
+    )
     plan_text = person.planning_system.format_plan_for_prompt() if person.planning_system is not None else "No active plan."
     goals_text = person.goal_system.format_goals_for_prompt() if person.goal_system is not None else "No goals set yet."
     lessons_text = "No lessons learned yet."
@@ -618,6 +655,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                     f"{e.get('overall_satisfaction_before', 0):.0f}->{e.get('overall_satisfaction_after', 0):.0f}"
                     for e in recent_exp_list[-3:]
                 )
+        if remembered:
+            recent_exp_str += "\n\nWhat I remember:\n" + remembered
 
         emotional_state_str = ", ".join(
             f"{name}: {val}" for name, val in emotions_before.items()
@@ -725,6 +764,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         recent_actions=recent_actions[-1:] if scene is not None else recent_actions,
         # A real world is moved through by its own actions, not by naming a place.
         destinations=() if scene is not None else None,
+        remembered=remembered,
     )
     chosen = usable_choice(action_response)
     _print_json("Action Response", action_response)
@@ -1105,4 +1145,6 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         "world_outcome": outcome.to_dict() if outcome is not None else None,
         "safety_check": asimov_response,
         "held_back": held_back,
+        "recalled_episodes": recalled_count,
+        "recall_seconds": recall_seconds,
     }
