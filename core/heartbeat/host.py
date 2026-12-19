@@ -246,6 +246,7 @@ class JenbinaHost:
                 raise
             self.person = person
             self.situation = situation
+            self._restore_reflection()
             self.debug_iterations = []
             self._people = {}
             self._holder = None
@@ -467,6 +468,7 @@ class JenbinaHost:
             # before it saves, and stops being the one allowed to let go.
             self._llm_wait.retake()
             self._beat_thread = None
+            self._keep_reflection()
             if not self.hosting:
                 # Abandoned mid-beat: a call to the world that was already
                 # under way may have left her logged in there.
@@ -475,6 +477,18 @@ class JenbinaHost:
             self._busy, self._stage = False, "idle"
             self.save()
         return succeeded
+
+    def _restore_reflection(self) -> None:
+        """Give her thinking back the note it left itself before a restart."""
+        restore = getattr(self.meta_cognitive_system, "restore_reflection", None)
+        if callable(restore):
+            restore(self.situation.reflection)
+
+    def _keep_reflection(self) -> None:
+        """Save the latest note her thinking left itself, with her situation."""
+        latest = getattr(self.meta_cognitive_system, "last_reflection", None)
+        if isinstance(latest, str):
+            self.situation.reflection = latest
 
     def _record(self, event, now: datetime) -> None:
         event.created_at = now

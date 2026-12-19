@@ -28,7 +28,7 @@ class TestPromptTemplates(unittest.TestCase):
             "overall_satisfaction", "emotional_state", "world_state_info",
             "current_plan_step", "learned_lessons", "current_goals",
             "working_memory", "inner_monologue", "self_narrative",
-            "curiosity_context", "recent_actions",
+            "curiosity_context", "recent_actions", "self_reflection",
         }
         self.assertEqual(set(ASSESS_PROMPT.input_variables), expected_vars)
 
@@ -127,6 +127,37 @@ class TestMalformedWorldDescription(unittest.TestCase):
         self.assertEqual(decision["chosen_action"], "rest")
         self.assertNotIn(None, [c.kwargs.get("broken_json") for c in fixer.call_args_list])
         self.assertNotIn("", [c.kwargs.get("broken_json") for c in fixer.call_args_list])
+
+
+class TestSelfReflectionInTheAssessment(unittest.TestCase):
+    def _run(self, **kwargs):
+        import json
+        from core.person.person import Person
+
+        step_outputs = [
+            json.dumps({"pressing_needs": []}),
+            json.dumps({"candidates": []}),
+            json.dumps({"chosen_action": "rest", "reasoning": "tired"}),
+        ]
+        llm = MagicMock()
+        llm.invoke.side_effect = [MagicMock(content=text) for text in step_outputs]
+        create_action_decision_chain(llm)(Person(), None, llm, None, **kwargs)
+        return llm.invoke.call_args_list[0].args[0]
+
+    def test_last_reflection_reaches_the_assess_step(self):
+        prompt = self._run(self_reflection="I keep picking rest; try something social.")
+        self.assertIn("What I noticed about my own thinking last time:\n"
+                      "I keep picking rest; try something social.", prompt)
+
+    def test_without_a_reflection_the_section_says_so(self):
+        self.assertIn("What I noticed about my own thinking last time:\nNothing noted yet.", self._run())
+
+    def test_a_long_reflection_is_cut_short(self):
+        from core.cognition.action_decision_chain import SELF_REFLECTION_LIMIT
+        prompt = self._run(self_reflection="x" * 5000)
+        section = prompt.split("What I noticed about my own thinking last time:\n", 1)[1].split("\n", 1)[0]
+        self.assertEqual(len(section), SELF_REFLECTION_LIMIT)
+        self.assertTrue(section.endswith("…"))
 
 
 if __name__ == "__main__":

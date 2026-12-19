@@ -3,6 +3,7 @@
 import json
 import unittest
 from datetime import datetime
+import unittest.mock
 from unittest.mock import MagicMock
 
 from core.cognition.meta_cognition import (
@@ -289,6 +290,113 @@ class TestMetaCognitiveSystem(unittest.TestCase):
         self.assertEqual(stats["total_processes"], 1)
         self.assertEqual(stats["total_insights"], 0)
         self.assertIn("cognitive_biases", stats)
+
+
+def _process(confidence=0.5):
+    return CognitiveProcess(
+        timestamp=datetime.now(), process_type="action_decision", input_data={"needs": {}},
+        output_data={"chosen_action": "rest", "reasoning_trace": ["long trace"]},
+        reasoning_chain=["assess", "decide"], confidence=confidence,
+    )
+
+
+class TestReflectAndSuggest(unittest.TestCase):
+    REPLY = {
+        "insight_type": "bias_detected", "description": "Chose rest again out of habit.",
+        "confidence": 0.7, "suggested_improvement": "Weigh social needs.",
+        "bias_detected": "anchoring_bias", "strategies": ["list two alternatives"],
+        "bias_mitigation": "question the first option", "confidence_calibration": "moderate",
+        "note_to_self": "I keep choosing rest; next time weigh seeing someone.",
+    }
+
+    def test_one_llm_call_gives_the_insight_the_strategies_and_the_note(self):
+        llm = _make_mock_llm(json.dumps(self.REPLY))
+        system = MetaCognitiveSystem(llm)
+        insight, strategies = system.reflect_and_suggest(_process(), {"decision_context": "action_selection"})
+        self.assertEqual(llm.invoke.call_count, 1)
+        self.assertEqual(insight.insight_type, "bias_detected")
+        self.assertEqual(strategies["strategies"], ["list two alternatives"])
+        self.assertEqual(strategies["bias_mitigation"], "question the first option")
+        self.assertAlmostEqual(system.cognitive_biases["anchoring_bias"], 0.1)
+        self.assertEqual(system.last_reflection, "I keep choosing rest; next time weigh seeing someone.")
+        self.assertEqual(system.format_reflection_for_prompt(), system.last_reflection)
+        # The trace is sent once, as the reasoning chain, not again inside the output.
+        self.assertNotIn("long trace", llm.invoke.call_args.args[0])
+
+    def test_without_a_note_the_suggested_improvement_is_kept(self):
+        reply = dict(self.REPLY)
+        del reply["note_to_self"]
+        system = MetaCognitiveSystem(_make_mock_llm(json.dumps(reply)))
+        system.reflect_and_suggest(_process(), {})
+        self.assertEqual(system.last_reflection, "Weigh social needs.")
+
+    def test_the_note_is_bounded(self):
+        reply = dict(self.REPLY, note_to_self="word " * 200)
+        system = MetaCognitiveSystem(_make_mock_llm(json.dumps(reply)))
+        system.reflect_and_suggest(_process(), {})
+        self.assertLessEqual(len(system.last_reflection), MetaCognitiveSystem.REFLECTION_LIMIT)
+
+    def test_a_failed_call_keeps_the_previous_note(self):
+        llm = _make_mock_llm("not json")
+        system = MetaCognitiveSystem(llm)
+        system.restore_reflection("Earlier note.")
+        insight, strategies = system.reflect_and_suggest(_process(), {})
+        self.assertIsNone(insight)
+        self.assertIn("error", strategies)
+        self.assertEqual(system.last_reflection, "Earlier note.")
+
+    def test_restore_ignores_anything_but_text(self):
+        system = MetaCognitiveSystem(_make_mock_llm())
+        system.restore_reflection(None)
+        self.assertEqual(system.format_reflection_for_prompt(), "Nothing noted yet.")
+
+
+class TestBoundedHistory(unittest.TestCase):
+    def test_history_and_insights_keep_only_the_most_recent(self):
+        reply = json.dumps({"insight_type": "good_reasoning", "description": "ok",
+                            "confidence": 0.8, "suggested_improvement": "none"})
+        system = MetaCognitiveSystem(_make_mock_llm(reply))
+        limit = MetaCognitiveSystem.MAX_HISTORY
+        for i in range(limit + 15):
+            process = system.monitor_cognitive_process("decision", {"i": i}, {}, [], 0.5)
+            system.reflect_on_process(process)
+        self.assertEqual(len(system.cognitive_history), limit)
+        self.assertEqual(system.cognitive_history[-1].input_data, {"i": limit + 14})
+        self.assertEqual(len(system.insights), limit)
+
+
+class TestMetaCognitiveActionChain(unittest.TestCase):
+    def _decide(self, decision, reflection_reply=None):
+        from core.cognition import enhanced_action_decision_chain as chain
+        from core.person.person import Person
+        system = MetaCognitiveSystem(_make_mock_llm(json.dumps(reflection_reply or TestReflectAndSuggest.REPLY)))
+        system.restore_reflection("Last time I rushed.")
+        seen = {}
+
+        def action_chain(person, world_description, llm, world_state, recent_actions=None, self_reflection=None):
+            seen["self_reflection"] = self_reflection
+            return dict(decision)
+
+        with unittest.mock.patch.object(chain, "create_action_decision_chain", return_value=action_chain):
+            result = chain.create_meta_cognitive_action_chain(MagicMock(), Person(), "{}", system)
+        return system, seen, result
+
+    def test_the_last_note_goes_in_and_a_new_one_comes_out_from_one_call(self):
+        system, seen, result = self._decide({"chosen_action": "rest", "reasoning": "tired"})
+        self.assertEqual(seen["self_reflection"], "Last time I rushed.")
+        self.assertEqual(system.llm.invoke.call_count, 1)
+        insights = result["meta_cognitive_insights"]
+        self.assertEqual(insights["reflection"], "Chose rest again out of habit.")
+        self.assertEqual(insights["suggested_improvements"], ["list two alternatives"])
+        self.assertEqual(insights["note_to_self"], system.last_reflection)
+        self.assertEqual(system.last_reflection, "I keep choosing rest; next time weigh seeing someone.")
+
+    def test_no_reflection_without_a_decision(self):
+        system, _, result = self._decide({"error": "Failed to parse JSON", "original": "?"})
+        system.llm.invoke.assert_not_called()
+        self.assertIsNone(result["meta_cognitive_insights"]["reflection"])
+        self.assertEqual(system.last_reflection, "Last time I rushed.")
+        self.assertEqual(system.cognitive_history, [])
 
 
 if __name__ == "__main__":

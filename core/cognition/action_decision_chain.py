@@ -16,7 +16,7 @@ ASSESS_PROMPT = PromptTemplate(
         "overall_satisfaction", "emotional_state", "world_state_info",
         "current_plan_step", "learned_lessons", "current_goals",
         "working_memory", "inner_monologue", "self_narrative",
-        "curiosity_context", "recent_actions",
+        "curiosity_context", "recent_actions", "self_reflection",
     ],
     template="""You are the internal reasoning system of a simulated person.
 Your job in this step is ONLY to assess the current situation — do NOT choose
@@ -33,6 +33,9 @@ Identity and self-narrative:
 
 Curiosity and exploration drive:
 {curiosity_context}
+
+What I noticed about my own thinking last time:
+{self_reflection}
 
 Person's Current Needs:
 - Hunger satisfaction: {hunger_satisfaction:.1f}%
@@ -125,6 +128,19 @@ Respond in JSON with:
 )
 
 
+SELF_REFLECTION_LIMIT = 240
+
+
+def _bounded_reflection(text: Optional[str]) -> str:
+    """Her last note about her own thinking, kept to one short line."""
+    text = " ".join(str(text or "").split())
+    if not text:
+        return "Nothing noted yet."
+    if len(text) > SELF_REFLECTION_LIMIT:
+        text = text[: SELF_REFLECTION_LIMIT - 1].rstrip() + "…"
+    return text
+
+
 def _invoke_and_parse(llm: BaseLLM, prompt_text: str) -> Dict[str, Any]:
     """Invoke the LLM and parse the JSON response, repairing if needed."""
     response = llm.invoke(prompt_text)
@@ -153,6 +169,7 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
         llm: BaseLLM,
         world_state: Optional[WorldState] = None,
         recent_actions: Optional[List[str]] = None,
+        self_reflection: Optional[str] = None,
     ) -> Dict[str, Any]:
         # ==============================================================
         # Gather context (unchanged from original)
@@ -250,6 +267,7 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
                 self_narrative=self_narrative,
                 curiosity_context=curiosity_context,
                 recent_actions="\n".join(f"- {a}" for a in (recent_actions or [])) or "None yet.",
+                self_reflection=_bounded_reflection(self_reflection),
             ),
         )
         print(f"    [CoT 1/3] Assessment complete: {len(assessment.get('pressing_needs', []))} pressing needs identified")
