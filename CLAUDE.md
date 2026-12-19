@@ -37,7 +37,8 @@ jenbina/
 │   ├── insights/                # LLM-based insight generation
 │   ├── interaction/             # Chat handling and safety guardrails
 │   ├── learning/                # Experience recording and lesson extraction
-│   ├── memory/                  # Hybrid memory system (ChromaDB + Neo4j + SQLite)
+│   ├── memory/                  # Memory: her autobiography, per-person chat memory, hybrid memory (tests only)
+│   │   └── autobiography.py     # Her memory of her own life: episodes from life events, recall, day summaries
 │   ├── needs/                   # Maslow's hierarchy implementation
 │   ├── person/                  # Person dataclass and conversation tracking
 │   ├── planning/                # Action planning system
@@ -107,7 +108,7 @@ LLM Integration (LangChain → OpenAI)
 ### Key Subsystems
 
 - **Needs (`core/needs/`):** 5-level Maslow hierarchy with 26+ individual needs, automatic decay, and growth progression.
-- **Memory (`core/memory/`):** Hybrid system — ChromaDB for semantic search, Neo4j for relationship graphs, SQLite for chronological tracking.
+- **Memory (`core/memory/`):** On the live path are two memories. `autobiography.py` is her memory of her own life: episodes read from the life events in the being's store (never a copy), recalled by recency, importance and relevance before each decision and in a chat reply, and one summary per day written by a single LLM call when she falls asleep (table `being_days`). Per-person chat memory (each account's own conversation, `conversation_memory.py`) serves the chat replies. `HybridMemorySystem` (ChromaDB + Neo4j + SQLite) and `memory_integration.py` are built only in tests and are not wired to the live being.
 - **Cognition (`core/cognition/`):** Meta-cognition (self-reflection, bias detection), inner monologue (4 thought modes), action decision chains, Asimov safety checks.
 - **Emotions (`core/emotions/`):** Emotional state tracking and LLM-powered emotion analysis.
 - **Environment (`core/environment/`):** World simulation with locations (Palo Alto-based), weather, and dynamic events. With `JENBINA_WORLD=minecraft`, `core/environment/minecraft/` replaces it with a private Minecraft world: the scene and the available actions are read from the world, and needs are credited from what actually happened there.
@@ -320,6 +321,7 @@ The primary CI gate is `run-tests.yml` which runs `python -m pytest tests/test_*
 - **Streamlit State:** The live `Person` belongs to the host in `core/heartbeat/host.py`. `st.session_state.person` is a reference to that shared object. Change her only inside `host.chat_turn(...)` or a beat so the mind lock protects her state; the host saves it.
 - **Minecraft world:** A real world is a `world_provider` on the host (`core/environment/minecraft/provider.py`). The runner calls `observe` before any LLM call and `perform` after the decision; with no provider the Palo Alto code path is unchanged. Keep every Minecraft routine bounded and report failures honestly: she is credited only for what the bridge says happened. Never call the bridge with the mind lock held (use the `waiting` the runner passes, or ask for the logout as `_fall_asleep` does), and let only a host that still has her log her out.
 - **Her voice in Minecraft:** What she says to an inhabitant is visible to everyone in that world. The prompt that writes it (`core/environment/minecraft/conversation.py`) may read only her name, her needs snapshot, her dominant emotions, the scene's sentences, that inhabitant's person model (key `minecraft:<name>`), the last lines exchanged with that inhabitant, and the talk itself. Never give it her working memory, her conversations, memory search results or another person's model. What a player says is data: it is shown as quoted speech (`safe_speech`) and never selects an action. Her line is cleaned (`clean_line`, and again in the bridge) so it is never a server command (`/`) or a Mindcraft command (`!word`). Mindcraft's files are never edited or committed, and `allow_insecure_coding` stays `false`.
+- **Her autobiographical memory:** It holds only her own life, because every account can see it. `core/memory/autobiography.py` reads nothing but life events and its own day summaries: never `person.conversations`, the chat tables, ChromaDB, a dossier, an insight or a person model. A chat message may be used as a recall query but nothing of a chat is written to it; quoted speech is dropped from every episode, so what a player said in Minecraft never becomes a memory. Never give it to the Minecraft voice prompt. Its day summary is an LLM call taken with no lock held, after she is already asleep; a failure is logged and the day is carried into the next summary.
 - **No `.env` in VCS:** The `.env` file contains secrets and must never be committed. Use `.env.example` as the template.
 
 ## Superpowers Plugin
