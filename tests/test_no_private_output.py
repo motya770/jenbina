@@ -37,6 +37,10 @@ def _collection_with(doc):
         "metadatas": [{"sender_name": "user_1", "receiver_name": "Jenbina",
                        "message_type": "user_message", "timestamp": "2026-01-01T00:00:00"}] * 2,
     }
+    collection.query.return_value = {
+        key: [value] for key, value in collection.get.return_value.items()
+    }
+    collection.query.return_value["distances"] = [[0.1, 0.2]]
     return collection
 
 
