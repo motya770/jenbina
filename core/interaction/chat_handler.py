@@ -349,6 +349,14 @@ def handle_chat_interaction(
             identity_context = person.self_narrative.format_for_prompt()
             context_parts.append(f"Identity / self-narrative:\n{identity_context}")
 
+        # Her own days (never anyone's chat): the message is only the query.
+        if person is not None and getattr(person, "autobiography", None) is not None:
+            try:
+                context_parts.append(
+                    f"What I remember of my own days:\n{person.autobiography.chat_section(user_input)}")
+            except Exception as err:  # noqa: BLE001 - a memory failure must never break a reply
+                print(f"Recalling her own days failed: {err}")
+
         curiosity_context = None
         if person is not None and getattr(person, "curiosity_system", None) is not None:
             available_actions = []

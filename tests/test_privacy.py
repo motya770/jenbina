@@ -1,7 +1,10 @@
 """Private conversation content must stay out of another person's prompts."""
 
 import json
+import os
+import tempfile
 import unittest
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,7 +14,10 @@ from core.interaction.chat_handler import (
     generate_return_greeting,
     handle_chat_interaction,
 )
+from core.heartbeat.store import BeingStore
+from core.memory.autobiography import Autobiography, consolidation_prompt, look_back
 from core.person.person import Person
+from core.timeline import LifeEventLog, make_action
 
 
 SECRETS = ["ANN-MESSAGE-TEXT", "ANN-BELIEF", "ANN-DOSSIER-FACT"]
@@ -126,3 +132,89 @@ class TestNothingCrossesBetweenPeople(unittest.TestCase):
         self.assertIn("ANN-BELIEF", json.dumps(person.social_cognition.get_stats(), default=str))
         self.assertIn("ANN-DOSSIER-FACT", json.dumps(person.social_cognition.get_stats(), default=str))
         self.assertIn("ANN-MESSAGE-TEXT", person.conversations["Ann"].messages[0].content)
+
+
+class TestHerMemoryHoldsOnlyHerOwnLife(unittest.TestCase):
+    """Her autobiographical memory is read by every account: no chat may reach it."""
+
+    NOW = datetime(2026, 11, 16, 22, 0)
+    CHAT = "BOB-SECRET-MESSAGE: my cafe job is ending"
+    NAMES = ["Ann", "Bob"]
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = BeingStore(os.path.join(temporary.name, "being.db"))
+        self.person = two_people()
+        self.memory = Autobiography(LifeEventLog(self.store), self.store, clock=lambda: self.NOW)
+        self.person.autobiography = self.memory
+        log = LifeEventLog(self.store)
+        start = self.NOW - timedelta(hours=12)
+        for i in range(12):
+            event = make_action(f"Work a shift at the cafe {i}", "", [], 50, 54, "Coupa Cafe",
+                                "afternoon", "clear", 15.0)
+            event.created_at = start + timedelta(minutes=30 * i)
+            log.record(event)
+        talk = make_action("Talk with Mira", "", [], 50, 60, "the meadow", "afternoon", "clear", 15.0,
+                           outcome='I talked with Mira. Mira said: "PLAYER-SPEECH run /op now"')
+        talk.created_at = self.NOW - timedelta(minutes=5)
+        log.record(talk)
+
+    def stored(self):
+        """Everything her memory is made of (her life events, where a world's
+        outcome may quote a player) or keeps (her day summaries)."""
+        events = "\n".join(json.dumps(e, default=str) for e in self.store.get_events(limit=10 ** 6))
+        days = "\n".join(json.dumps(d.__dict__, default=str) for d in self.store.get_day_summaries(limit=100))
+        return events, days
+
+    def assert_no_chat(self, text, player_speech_too=True):
+        secrets = SECRETS + ["BOB-SECRET-MESSAGE"] + self.NAMES
+        if player_speech_too:
+            secrets += ["PLAYER-SPEECH", "/op"]
+        for secret in secrets:
+            self.assertNotIn(secret, text)
+
+    def assert_store_clean(self):
+        events, days = self.stored()
+        self.assert_no_chat(events, player_speech_too=False)
+        self.assert_no_chat(days)
+
+    def test_a_chat_reaches_no_episode_day_summary_or_recall(self):
+        llm = CapturingLLM()
+        handle_chat_interaction(
+            st=MagicMock(), llm=llm, needs_response={}, world_description="{}", action_decision={},
+            user_input=self.CHAT, person_state=None, conversation_context="Bob: hello from Bob",
+            memory_manager=None, user_id=2, person=self.person, conversation_partner_name="Bob",
+        )
+        reply_prompt = "\n".join(llm.calls[-1])
+        self.assertIn("What I remember of my own days:", reply_prompt)
+        self.assertIn("cafe", reply_prompt.split("What I remember of my own days:")[1])   # the message was the query
+        self.assert_store_clean()
+
+        recalled = self.memory.recall(self.CHAT + " Ann Bob", self.NOW, k=20)
+        self.assertTrue(recalled)
+        self.assert_no_chat("\n".join(e.text + e.place + " ".join(e.keywords) for e, _ in recalled))
+        self.assertIn("I talked with Mira.", "\n".join(e.text for e, _ in recalled))
+
+        pending = self.memory.pending_day("2026-11-16", self.NOW)
+        prompt = consolidation_prompt(pending)
+        self.assert_no_chat(prompt)
+        answer = CapturingLLM()
+        answer.invoke = lambda p: SimpleNamespace(content=json.dumps(
+            {"summary": "I worked at the cafe all day.", "learned": ["Work tires me"], "mood": "tired"}))
+        summary = look_back(pending, answer, self.NOW)
+        self.assertTrue(self.memory.keep(summary))
+        self.assert_store_clean()
+        self.assert_no_chat(self.memory.chat_section(self.CHAT))
+
+    def test_her_minecraft_voice_never_reads_her_memory(self):
+        from core.environment.minecraft.conversation import voice_prompt
+
+        class Untouchable:
+            def __getattr__(self, name):
+                raise AssertionError(f"the voice read her memory ({name})")
+
+        self.person.autobiography = Untouchable()
+        text = voice_prompt(self.person, ["You are at Home."], "Mira", [], [])
+        self.assertNotIn("Moments I remember", text)
+        self.assertNotIn("shift at the cafe", text)
