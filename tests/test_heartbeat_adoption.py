@@ -121,6 +121,12 @@ class TestBuildPerson(unittest.TestCase):
         self.assertEqual(person.last_decay_at, VISIT)
         self.assertIn("Keep my memory", person.working_memory.format_for_prompt())
 
+    def test_restored_inner_monologue_uses_the_same_llm_as_a_new_one(self):
+        original = build_person(None, self.llm, self.json_llm, self.insight_llm)
+        restored = build_person(original.serialize(), self.llm, self.json_llm, self.insight_llm)
+        self.assertIsNotNone(restored.inner_monologue)
+        self.assertIs(restored.inner_monologue.llm, self.llm)
+
     def test_restored_insights_keep_person_state_on_the_plain_insight_llm(self):
         raw = json.loads(saved_state(1, 4)["person_state_json"])
         raw["insight_system"]["people"] = {
