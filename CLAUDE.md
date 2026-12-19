@@ -113,6 +113,7 @@ LLM Integration (LangChain → OpenAI)
 - **Environment (`core/environment/`):** World simulation with locations (Palo Alto-based), weather, and dynamic events. With `JENBINA_WORLD=minecraft`, `core/environment/minecraft/` replaces it with a private Minecraft world: the scene and the available actions are read from the world, and needs are credited from what actually happened there.
 - **Goals (`core/goals/`):** Short/mid/long-term objective generation and tracking.
 - **Learning (`core/learning/`):** Experience recording, lesson extraction, confidence tracking.
+- **How an action has consequences:** the decide step returns the sentence (`chosen_action`) and structure: `action_category` (an executor key from `ACTION_KEYS` in `core/needs/maslow_decision_chain.py`, or `"none"`), `destination` (a known place or null), `plan_step` (`"follow"`/`"defer"`/null), `goal_ids`, `lesson_ids` and `confidence`. In the described world `resolve_consequences` (`core/simulation_runner.py`) credits needs and moves her from the fields and reads the sentence (`match_action_key`, `_detect_location_from_action`) only when a field is absent or invalid. The ids are recorded on the experience: named goals advance on a good outcome (advancing restores confidence; decay abandons only neglected goals), `"follow"`/`"defer"` decide whether the plan step was taken, and named lessons are the ones reinforced or weakened. Substring matching remains only as the fallback. Goals and lessons carry short ids (`g-…`, `l-…`) that survive saving.
 
 ## Common Commands
 
@@ -190,8 +191,13 @@ python tests/run_chain_tests.py
 
 `run_eval.py` measures behaviour, not just that code runs, so a change to her
 mind can be compared before and after. Part A scores how chosen actions are
-credited (`match_action_key` and `_detect_location_from_action`) on the
-labelled sentences in `core/evaluation/action_cases.py`. Part B replays steps
+credited on the labelled sentences in `core/evaluation/action_cases.py`: the
+text heuristics (`match_action_key` and `_detect_location_from_action`)
+alone, then the beat's resolver on decisions with the labelled fields (must
+be 100%), without them and with invalid ones (both must equal the
+heuristics). The scripted decide reply knows each action's label, so Part B
+crediting through the fields is an upper bound; it spoils one field in ten
+(`structure_error_rate`) to keep the fallback exercised. Part B replays steps
 of simulated time through the host's rhythm with `ScriptedLLM`, a seeded
 double that recognises each prompt by a marker, and prints metrics: action
 variety and crediting, needs, goals, plans, lessons, held-back and failed
