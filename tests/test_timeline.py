@@ -78,6 +78,20 @@ class TestTitles(unittest.TestCase):
                          ("gap", "Was away for 3h 10m", {"seconds": 11400}))
         self.assertTrue({SLEEP, WAKE, GAP}.issubset(KINDS))
 
+    def test_body_events_and_collapse_have_plain_titles_and_render(self):
+        from core.timeline import BODY, make_body
+        from core.ui.pixel_theme import event_html
+        from core.ui.timeline import HER_DAY_KINDS
+        started = make_body("deprived", True, ["hunger", "sleep"], 41.27)
+        self.assertEqual((started.kind, started.title), (BODY, "Going without hunger and sleep began to cost her health"))
+        self.assertEqual(started.detail, {"condition": "deprived", "started": True,
+                                          "needs": ["hunger", "sleep"], "health": 41.3})
+        self.assertEqual(make_body("weak", False).title, "Recovered her strength")
+        self.assertEqual(make_sleep("collapsed").title, "Collapsed from exhaustion")
+        self.assertIn(BODY, KINDS)
+        self.assertIn(BODY, HER_DAY_KINDS)
+        self.assertIn(">BODY<", event_html(BODY, started.title))
+
     def test_shorten_cuts_at_word_boundary_with_ellipsis(self):
         self.assertEqual(shorten("attend live music at coupa cafe tonight", 20), "attend live music…")
 

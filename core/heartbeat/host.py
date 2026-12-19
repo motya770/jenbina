@@ -24,7 +24,7 @@ from core.heartbeat.rhythm import (
 from core.heartbeat.store import BeingStore, make_owner_id
 from core.person.person import Person
 from core.simulation_runner import run_single_iteration_headless
-from core.timeline import LifeEventLog, format_duration, make_gap, make_sleep, make_wake
+from core.timeline import LifeEventLog, format_duration, make_body, make_gap, make_sleep, make_wake
 
 
 logger = logging.getLogger("jenbina.heartbeat")
@@ -389,10 +389,11 @@ class JenbinaHost:
                 now = self.clock()
                 try:
                     self._check_lost_time(now)
-                    if self._take_step_request(now):
+                    collapsed = self.person.maslow_needs.collapsed
+                    if not collapsed and self._take_step_request(now):
                         self._beat(now)
                         return Step(BEAT, "requested")
-                    step = decide(self.situation, now, self.config)
+                    step = decide(self.situation, now, self.config, collapsed=collapsed)
                     if step.kind == BEAT:
                         self._beat(now)
                     elif step.kind == SLEEP_TICK:
@@ -475,6 +476,8 @@ class JenbinaHost:
                 self._leave_asked = True
             del self.debug_iterations[:-self.config.debug_limit]
             self._busy, self._stage = False, "idle"
+            if self.hosting:
+                self._note_body(self.clock())
             self.save()
         return succeeded
 
@@ -493,6 +496,13 @@ class JenbinaHost:
     def _record(self, event, now: datetime) -> None:
         event.created_at = now
         self.event_log.record(event)
+
+    def _note_body(self, now: datetime) -> None:
+        """Put on her timeline each consequence of unmet needs that began or ended."""
+        needs = self.person.maslow_needs
+        for condition, started in needs.take_body_changes():
+            health = needs.get_need_satisfaction("health")
+            self._record(make_body(condition, started, needs.deprived_needs(), health), now)
 
     def _start_world(self) -> None:
         """Start a real world's own processes; a described world has none."""
@@ -564,6 +574,7 @@ class JenbinaHost:
         owned = tuple(getattr(self.world_provider, "skip_needs", ()))
         self.person.update_all_needs(now=now, skip_needs=("sleep",) + owned)
         s.last_sleep_tick_at = now
+        self._note_body(now)
         self.save()
 
     def _wake(self, now: datetime, reason: str) -> None:

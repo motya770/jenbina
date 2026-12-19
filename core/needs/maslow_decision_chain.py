@@ -119,17 +119,29 @@ Consider:
     return response_content
 
 
-def create_maslow_action_executor(person_needs: MaslowNeedsSystem):
+def nap_sleep_credit(sleep_config=None) -> float:
+    """The sleep need a daytime nap or rest restores: what real sleep would give
+    over one beat, at the host's own recovery rate and beat interval."""
+    if sleep_config is None:
+        from core.heartbeat.rhythm import RhythmConfig
+        sleep_config = RhythmConfig()
+    hours = sleep_config.beat_interval.total_seconds() / 3600
+    return sleep_config.sleep_recovery_per_hour * hours
+
+
+def create_maslow_action_executor(person_needs: MaslowNeedsSystem, sleep_config=None):
     """
     Create an action executor that can satisfy needs based on actions taken
-    
+
     Args:
         person_needs: MaslowNeedsSystem instance
-        
+        sleep_config: the host's RhythmConfig, for the nap credit; defaults apply without one
+
     Returns:
         Function that takes an action and updates needs accordingly
     """
-    
+    nap = nap_sleep_credit(sleep_config)
+
     def execute_action(action: str, action_details: Dict[str, Any] = None):
         """
         Execute an action and update needs accordingly
@@ -146,8 +158,10 @@ def create_maslow_action_executor(person_needs: MaslowNeedsSystem):
             # Physiological actions
             'eat': {'hunger': 60.0, 'health': 15.0, 'security': 5.0, 'stability': 5.0},
             'drink': {'thirst': 50.0, 'health': 10.0, 'hunger': 5.0},
-            'sleep': {'sleep': 70.0, 'health': 20.0, 'stability': 10.0, 'self_esteem': 5.0},
-            'rest': {'sleep': 30.0, 'health': 15.0, 'stability': 5.0},
+            # A nap or a rest within one beat is worth what real sleep gives in a
+            # beat; going to bed properly happens through the host's sleep.
+            'sleep': {'sleep': nap, 'health': 20.0, 'stability': 10.0, 'self_esteem': 5.0},
+            'rest': {'sleep': nap, 'health': 15.0, 'stability': 5.0},
             'find_shelter': {'shelter': 40.0, 'security': 30.0, 'protection': 15.0},
             'maintain_health': {'health': 40.0, 'sleep': 10.0, 'confidence': 10.0},
 

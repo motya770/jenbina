@@ -174,7 +174,46 @@ class TestActionKeywordMatch(unittest.TestCase):
                 patch("core.simulation_runner.get_llm", return_value=MagicMock()), \
                 patch("core.simulation_runner.match_action_key", return_value="sleep"):
             hr.run_single_iteration_headless(person, MagicMock(), meta, 0, context)
-        self.assertGreater(person.maslow_needs.needs["sleep"].satisfaction, 60.0)
+        # Without the host's sleep path a nap is credited one beat of real sleep.
+        from core.needs.maslow_decision_chain import nap_sleep_credit
+        self.assertAlmostEqual(person.maslow_needs.needs["sleep"].satisfaction,
+                               10.0 + nap_sleep_credit(), delta=0.5)
+
+
+class TestBodyStateReachesHerDecision(unittest.TestCase):
+    def decision_memory(self, prepare):
+        import core.simulation_runner as hr
+        person, meta, patches = build_env(hr)
+        prepare(person.maslow_needs)
+        seen = []
+
+        def decide(**kwargs):
+            seen.append(kwargs["person"].working_memory.format_for_prompt())
+            return dict(ACTION)
+
+        context = {"simulation_history": [], "jenbina_location": "Jenbina's House",
+                   "debug_iterations": [], "event_log": EventLog()}
+        with patches, patch.object(hr, "create_meta_cognitive_action_chain", decide), \
+                patch.object(hr, "generate_proactive_message", return_value=None), \
+                patch.object(hr, "get_llm", return_value=MagicMock()):
+            hr.run_single_iteration_headless(person, MagicMock(), meta, 0, context)
+        return seen[0], person
+
+    def test_a_body_in_trouble_is_named_in_what_her_decision_reads(self):
+        def starve(needs):
+            needs.needs["hunger"].satisfaction = 0.0
+            needs.deprivation_hours["hunger"] = 9.0
+            needs.needs["health"].satisfaction = 15.0
+        text, person = self.decision_memory(starve)
+        self.assertIn("My body: I have been badly hungry for 9 hours.", text)
+        self.assertIn("I feel weak", text)
+        # Told for this moment only: the next update drops it.
+        person.working_memory.update(needs={}, emotions={})
+        self.assertNotIn("My body:", person.working_memory.format_for_prompt())
+
+    def test_a_body_that_is_fine_adds_nothing(self):
+        text, _ = self.decision_memory(lambda needs: None)
+        self.assertNotIn("My body:", text)
 
 
 class HeadlessFixture(unittest.TestCase):

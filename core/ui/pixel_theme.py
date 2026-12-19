@@ -108,6 +108,7 @@ EVENT_TAGS = {
     "sleep": "SLEEP",
     "wake": "WAKE",
     "gap": "GAP",
+    "body": "BODY",
 }
 GENERIC_EVENT_TAG = "EVENT"
 

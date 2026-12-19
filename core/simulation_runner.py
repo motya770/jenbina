@@ -488,6 +488,11 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         world_context=world_ctx_wm,
         sleep_satisfaction=person.maslow_needs.get_need_satisfaction("sleep"),
     )
+    # When her body is in trouble she is told so plainly, for this moment only:
+    # the working memory reaches every step of her decision.
+    body_line = person.maslow_needs.body_state_line()
+    if body_line:
+        person.working_memory.add_note(body_line, cycles=1)
 
     wm_text = person.working_memory.format_for_prompt()
     plan_text = person.planning_system.format_plan_for_prompt() if person.planning_system is not None else "No active plan."
@@ -648,7 +653,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     emotions_at_action = person.get_emotions_snapshot()
     satisfaction_at_action = person.maslow_needs.get_overall_satisfaction()
 
-    action_executor = create_maslow_action_executor(person.maslow_needs)
+    action_executor = create_maslow_action_executor(person.maslow_needs, context.get("sleep_config"))
     outcome = None
     matched_action = None
     fell_asleep = False

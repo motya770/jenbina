@@ -870,6 +870,47 @@ class TestTurnsAndStepOnce(HostCase):
         self.assertEqual(self.host.person_key({"id": 2, "display_name": "Ann"}), "Ann (2)")
 
 
+class TestRealStakes(HostCase):
+    def test_collapse_puts_her_to_sleep_without_a_beat_and_she_wakes_by_the_usual_rules(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.host.situation.last_beat_at = self.now - timedelta(minutes=1)
+        self.assertEqual(self.host.tick(), Step(FALL_ASLEEP, "collapsed"))
+        self.assertEqual(self.calls, [])
+        event = self.store.get_events()[-1]
+        self.assertEqual((event["kind"], event["title"]), ("sleep", "Collapsed from exhaustion"))
+        self.assertEqual(event["detail"]["reason"], "collapsed")
+        steps = self.live(hours=7)
+        self.assertIn(Step(WAKE, "morning"), steps)
+        self.assertEqual(self.host.situation.phase, AWAKE)
+        self.assertFalse(needs.collapsed)
+        self.assertGreater(needs.get_need_satisfaction("sleep"), 60.0)
+
+    def test_disabled_sleep_keeps_her_awake_even_collapsed(self):
+        host = self.host
+        host.config = RhythmConfig(sleep_enabled=False)
+        host.person.maslow_needs.needs["sleep"].satisfaction = 0.0
+        host.person.maslow_needs.sleep_empty_hours = 5.0
+        self.assertEqual(host.tick(), Step(BEAT))
+        self.assertEqual(host.situation.phase, AWAKE)
+
+    def test_consequences_reach_her_timeline_when_they_begin_and_end(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["hunger"].satisfaction = 0.0
+        self.live(hours=3)
+        body = [e for e in self.store.get_events() if e["kind"] == "body"]
+        self.assertEqual(len(body), 1)
+        self.assertEqual(body[0]["detail"]["condition"], "deprived")
+        self.assertTrue(body[0]["detail"]["started"])
+        self.assertIn("hunger", body[0]["title"])
+        needs.needs["hunger"].satisfaction = 100.0
+        self.live(minutes=20)
+        body = [e for e in self.store.get_events() if e["kind"] == "body"]
+        self.assertEqual(len(body), 2)
+        self.assertFalse(body[1]["detail"]["started"])
+
+
 class TestUnreadableState(HostCase):
     def test_corrupt_person_state_stops_the_host_and_is_not_overwritten(self):
         self.host.stop()
