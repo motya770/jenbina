@@ -27,6 +27,7 @@ from core.emotions.emotion_analysis_chain import analyze_emotion_impact
 from core.interaction.chat_handler import generate_proactive_message, history_context
 from core.connect import get_llm
 from core.heartbeat.rhythm import should_fall_asleep
+from core.heartbeat.store import address_name
 from core.timeline import (
     EventLog,
     record_action,
@@ -206,6 +207,15 @@ def _print_json(label: str, data):
             print(f"    {line}")
     except Exception:
         print(f"  {label}: {data}")
+
+
+def _display_name(user_db, user_id) -> str:
+    """How she addresses an account in a message she starts, "User" when it
+    cannot be read."""
+    try:
+        return address_name(user_db.get_user_by_id(user_id) if user_db is not None else None)
+    except Exception:
+        return address_name(None)
 
 
 def _check_proactive_triggers(person, display_name="User"):
@@ -671,7 +681,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         )
         if getattr(person, "social_interaction_tracker", None) is not None:
             # Without names: her thoughts land on the timeline every account sees.
-            world_context_str += "\n" + person.social_interaction_tracker.format_for_prompt(names=False)
+            world_context_str += "\n" + person.social_interaction_tracker.format_for_prompt()
 
         last_action = "Nothing in particular."
         sim_history = context.get("simulation_history")
@@ -1073,7 +1083,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         "world_summary": world_summary,
         "curiosity_stats": person.curiosity_system.get_stats() if getattr(person, "curiosity_system", None) else None,
         "social_interaction_stats": (
-            person.social_interaction_tracker.get_stats() if getattr(person, "social_interaction_tracker", None) else None
+            # Names included: shown only on the admin's Debug Info page.
+            person.social_interaction_tracker.get_full_stats()
+            if getattr(person, "social_interaction_tracker", None) else None
         ),
     }
     context.setdefault("debug_iterations", []).append(debug_entry)
@@ -1096,9 +1108,12 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 proactive_llm = get_llm(provider="openai", temperature=1)
                 context["_proactive_llm"] = proactive_llm
 
+            # Built only from her own state and this person's own data.
+            user_db = context.get("user_db")
             message = generate_proactive_message(
                 person, proactive_llm, triggers,
-                display_name=person_key,
+                display_name=_display_name(user_db, user_id),
+                person_key=person_key,
                 recent_actions=recent_actions_for_msg,
                 world_context=world_context_for_msg,
             )
@@ -1108,10 +1123,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                     person.social_cognition.get_or_create_model(person_key).last_proactive_at = datetime.now()
                 proactive_sent_to = person_key
                 # Store in SQLite if available
-                user_db = context.get("user_db")
                 if user_db is not None:
                     user_db.store_message(user_id, "Jenbina", message, "proactive_message")
-                print(f"  Proactive message sent: {message[:80]}...")
+                print(f"  Proactive message sent ({len(message)} chars)")
     except Exception as e:
         print(f"  Proactive message check failed: {e}")
 

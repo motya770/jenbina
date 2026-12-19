@@ -186,6 +186,15 @@ class Person:
         """Get all conversations"""
         return self.conversations
     
+    def holds_person_key(self, key: str) -> bool:
+        """Whether a conversation, person model or insight state is already
+        kept under ``key``: a new account must never be given such a key."""
+        return (key in self.conversations
+                or (self.social_cognition is not None and key in self.social_cognition.models)
+                or (self.insight_system is not None and key in getattr(self.insight_system, "people", {}))
+                or (self.social_interaction_tracker is not None and any(
+                    i.person_name == key for i in list(self.social_interaction_tracker.interactions))))
+
     def get_conversation_summary(self, outsider_name: str) -> Dict[str, Any]:
         """Get a summary of conversation with a specific outsider"""
         if outsider_name not in self.conversations:
@@ -200,36 +209,38 @@ class Person:
                                for msg in conversation.get_recent_messages(5)]
         }
     
-    def get_communication_stats(self) -> Dict[str, Any]:
-        """Get overall communication statistics"""
-        total_conversations = len(self.conversations)
-        total_messages = sum(len(conv.messages) for conv in self.conversations.values())
-        
-        # Get most active conversations
-        active_conversations = sorted(
-            self.conversations.items(),
-            key=lambda x: len(x[1].messages),
-            reverse=True
-        )[:5]
-        
-        return {
-            "total_conversations": total_conversations,
-            "total_messages": total_messages,
-            "most_active_conversations": [
-                {"outsider": name, "message_count": len(conv.messages)} 
-                for name, conv in active_conversations
-            ]
+    def get_communication_stats(self, partner: str | None = None) -> Dict[str, Any]:
+        """How much she talks, told to ``partner`` (a person key).
+
+        Nobody but ``partner`` is ever identified: no names, no keys, no
+        per-person counts. Others are a count of people, and the total number
+        of messages is given only when it cannot be pinned on one other
+        person (with no partner, or with at least two others).
+        """
+        others = [conv for name, conv in self.conversations.items() if name != partner]
+        stats: Dict[str, Any] = {
+            "total_conversations": len(self.conversations),
+            "other_people": len(others),
         }
-    
-    def describe_day(self) -> str:
-        """Return a first-person narrative of Jenbina's social day."""
+        if partner is None or len(others) >= 2:
+            stats["total_messages"] = sum(len(conv.messages) for conv in self.conversations.values())
+        if partner is not None:
+            mine = self.conversations.get(partner)
+            stats["messages_with_you"] = len(mine.messages) if mine else 0
+        return stats
+
+    def describe_day(self, partner: str | None = None) -> str:
+        """Her social day in the first person, told to ``partner``; nobody
+        else is named."""
         if self.social_interaction_tracker is not None:
-            return self.social_interaction_tracker.describe_day()
+            return self.social_interaction_tracker.describe_day(partner=partner)
         return "I didn't really talk to anyone today."
 
 
     def get_current_state(self, partner: str | None = None):
-        """Get a summary of the person's current state"""
+        """A summary of her current state for a prompt built for ``partner``
+        (a person key). Only that person is identified; everyone else is an
+        anonymous count. Without a partner nobody is identified."""
         state = {"name": self.name}
 
         # Add Maslow needs state
@@ -239,8 +250,7 @@ class Person:
         state["emotions"] = self.emotion_system.get_emotional_state_summary()
 
         # Add communication state
-        comm_stats = self.get_communication_stats()
-        state["communication"] = comm_stats
+        state["communication"] = self.get_communication_stats(partner)
 
         # Add learning state
         if self.learning_system is not None:
@@ -274,7 +284,7 @@ class Person:
             state["curiosity"] = self.curiosity_system.get_stats()
         # Add social interaction tracker state
         if self.social_interaction_tracker is not None:
-            state["social_interactions"] = self.social_interaction_tracker.get_stats()
+            state["social_interactions"] = self.social_interaction_tracker.get_stats(partner=partner)
 
         return state
     

@@ -24,8 +24,13 @@ CHAT_NOTICE_KEY = "chat_notice"
 COUNTED_MESSAGE_TYPES = ("user_message", BLOCKED_MESSAGE_TYPE)
 
 
-def check_return_greeting(person, llm, person_key: str, now: datetime | None = None) -> str | None:
-    """Check how long since last visit and return an appropriate greeting, or None."""
+def check_return_greeting(person, llm, person_key: str, now: datetime | None = None,
+                          display_name: str | None = None) -> str | None:
+    """Check how long since last visit and return an appropriate greeting, or None.
+
+    ``person_key`` identifies the person; ``display_name`` is how she greets
+    them (the key by default)."""
+    name = display_name or person_key
     if st.session_state.get("showed_return_greeting"):
         return None
 
@@ -38,7 +43,7 @@ def check_return_greeting(person, llm, person_key: str, now: datetime | None = N
         # First-time user
         st.session_state.showed_return_greeting = True
         if llm is not None:
-            return generate_first_greeting(person, llm, person_key)
+            return generate_first_greeting(person, llm, name, person_key=person_key)
         return None
 
     gap = now - last
@@ -51,7 +56,7 @@ def check_return_greeting(person, llm, person_key: str, now: datetime | None = N
 
     # Use LLM-generated greeting if available
     if llm is not None:
-        return generate_return_greeting(person, llm, gap_hours, person_key)
+        return generate_return_greeting(person, llm, gap_hours, name, person_key=person_key)
 
     # Fallback static greetings
     if gap_hours < 6:
@@ -112,7 +117,8 @@ def ensure_greeting(host, user: dict, llm) -> None:
     with host.greeting_turn(user) as turn:
         if turn is None:
             return
-        greeting = check_return_greeting(host.person, llm, turn.person_key)
+        greeting = check_return_greeting(host.person, llm, turn.person_key,
+                                         display_name=turn.display_name)
         if greeting:
             host.person.send_message(turn.person_key, greeting, "greeting")
         # Considered once per session, greeted or not. The timeline refreshes
@@ -176,6 +182,7 @@ def handle_user_input(person, llm, memory_manager, debug_mode, user_input, turn:
             user_id=user_id,
             person=person,
             conversation_partner_name=person_key,
+            partner_display_name=turn.display_name,
             recent_actions=recent_actions,
         )
 

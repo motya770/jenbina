@@ -665,14 +665,14 @@ class TestTalkingDuringAMoment(HostCase):
 
         self.host.iteration_fn = during_the_beat
         self.assertEqual(self.host.tick(), Step(BEAT))
-        messages = [m.content for m in self.host.person.conversations["Ann"].messages]
+        messages = [m.content for m in self.host.person.conversations["user:1"].messages]
         self.assertEqual(messages, ["are you there?", "yes"])
         self.assertEqual(self.host.situation.beats_count, 1)
         self.assertEqual(self.host.situation.last_chat_at, self.now)
         again = self.make_host()
         self.host.stop()
         self.assertTrue(again.start(threads=False))
-        self.assertEqual(len(again.person.conversations["Ann"].messages), 2)     # the beat's save kept the chat
+        self.assertEqual(len(again.person.conversations["user:1"].messages), 2)     # the beat's save kept the chat
 
     def test_a_second_beat_cannot_start_inside_the_first(self):
         results = []
@@ -753,7 +753,7 @@ class TestTurnsAndStepOnce(HostCase):
         self.host.tick()
         self.advance(minutes=20)
         with self.host.chat_turn(ANN) as turn:
-            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("Ann", 1, False))
+            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("user:1", 1, False))
             self.advance(minutes=10)
         self.assertEqual(self.host.situation.last_chat_at, self.now)
         self.assertEqual(self.host.tick(), Step(WAIT, "attention"))
@@ -770,7 +770,7 @@ class TestTurnsAndStepOnce(HostCase):
                 self.host.person.receive_message(turn.person_key, "saved even on failure")
                 raise ValueError("chat failed")
         saved = Person.deserialize(self.store.load_state()[0])
-        self.assertEqual(saved.conversations["Bob"].messages[-1].content, "saved even on failure")
+        self.assertEqual(saved.conversations["user:2"].messages[-1].content, "saved even on failure")
 
     def test_greeting_turn_yields_none_while_the_mind_is_busy_and_pulse_keeps_running(self):
         acquired, release = threading.Event(), threading.Event()
@@ -794,11 +794,11 @@ class TestTurnsAndStepOnce(HostCase):
 
     def test_greeting_turn_saves_without_taking_attention(self):
         with self.host.greeting_turn(ANN) as turn:
-            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("Ann", 1, False))
+            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("user:1", 1, False))
             self.host.person.send_message(turn.person_key, "hello", "greeting")
         self.assertIsNone(self.host.situation.last_chat_at)
         saved = Person.deserialize(self.store.load_state()[0])
-        self.assertEqual(saved.conversations["Ann"].messages[-1].message_type, "greeting")
+        self.assertEqual(saved.conversations["user:1"].messages[-1].message_type, "greeting")
 
     def test_step_once_ignores_interval_attention_and_backoff_but_not_cap_or_sleep(self):
         self.host.tick()
@@ -860,14 +860,25 @@ class TestTurnsAndStepOnce(HostCase):
             )
         self.advance(minutes=3)
         self.host.tick()
-        self.assertEqual(self.calls[-1]["context"]["proactive_target"], (1, "Ann"))
+        self.assertEqual(self.calls[-1]["context"]["proactive_target"], (1, "user:1"))
 
     def test_person_keys_are_cached_per_account_and_names_stay_distinct(self):
         with patch.object(self.store, "person_key", wraps=self.store.person_key) as key:
-            self.assertEqual(self.host.person_key(ANN), "Ann")
-            self.assertEqual(self.host.person_key({"id": 1, "display_name": "Anne"}), "Ann")
-            key.assert_called_once_with(1, "Ann")
-        self.assertEqual(self.host.person_key({"id": 2, "display_name": "Ann"}), "Ann (2)")
+            self.assertEqual(self.host.person_key(ANN), "user:1")
+            self.assertEqual(self.host.person_key({"id": 1, "display_name": "Anne"}), "user:1")
+            key.assert_called_once()
+        self.assertEqual(self.host.person_key({"id": 2, "display_name": "Ann"}), "user:2")
+
+    def test_a_new_account_never_gets_a_key_that_holds_her_data(self):
+        # Something of hers is still kept under "user:3" (say, from an older save).
+        self.host.person.receive_message("user:3", "NOT-YOURS")
+        key = self.host.person_key({"id": 3, "display_name": "Ann"})
+        self.assertNotEqual(key, "user:3")
+        self.assertNotIn(key, self.host.person.conversations)
+
+    def test_a_turn_carries_how_she_addresses_the_person(self):
+        with self.host.chat_turn({"id": 2, "display_name": "  Ann "}) as turn:
+            self.assertEqual((turn.person_key, turn.display_name), ("user:2", "Ann"))
 
 
 class TestRealStakes(HostCase):

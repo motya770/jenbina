@@ -215,8 +215,13 @@ class SocialCognitionSystem:
             "confidence": round(confidence, 2),
         }
 
-    def format_for_prompt(self, entity_name: str, latest_user_message: str = "") -> str:
-        """Build a concise ToM context block for LLM prompting."""
+    def format_for_prompt(self, entity_name: str, latest_user_message: str = "",
+                          label: str | None = None) -> str:
+        """Build a concise ToM context block for LLM prompting.
+
+        Reads only the model kept under ``entity_name``; ``label`` is how the
+        block names that person (their display name), the key by default.
+        """
         model = self.get_or_create_model(entity_name)
         strategy = self.choose_social_strategy(entity_name, latest_user_message)
         prediction = self.predict_reaction(entity_name, strategy)
@@ -229,7 +234,7 @@ class SocialCognitionSystem:
 
         rel = model.relationship
         return (
-            f"Person model for {entity_name}:\n"
+            f"Person model for {label or entity_name}:\n"
             f"- Inferred emotion: {model.inferred_emotional_state}\n"
             f"- Beliefs: {beliefs_text}\n"
             f"- Interests: {interests_text}\n"

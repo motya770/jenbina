@@ -171,82 +171,86 @@ class SocialInteractionTracker:
 
     # -- day description ----------------------------------------------------
 
-    def describe_day(self, day_start_ts: Optional[float] = None) -> str:
-        """Produce a first-person summary Jenbina can use to describe her social day.
+    @staticmethod
+    def _dominant_tone(interactions: List[SocialInteraction]) -> str:
+        tones = [i.emotional_tone for i in interactions]
+        return max(set(tones), key=tones.count) if tones else "neutral"
 
-        Example output:
-            "Today I met 3 people. I had a warm conversation with Alice.
-             I also chatted with Bob — the tone was neutral. I briefly
-             talked to a stranger during my walk, which felt a bit tense."
+    @staticmethod
+    def _people_word(n: int) -> str:
+        return "person" if n == 1 else "people"
+
+    def describe_day(self, day_start_ts: Optional[float] = None, partner: Optional[str] = None) -> str:
+        """A first-person summary of her social day, told to ``partner``.
+
+        Only ``partner`` is named (as "you"), with how it went with them;
+        everyone else she met is an anonymous count. Without a partner nobody
+        is named.
+
+        Example (partner "Alice"):
+            "Today I met 3 people: you and 2 others. I had a conversation
+             with you — it felt warm."
         """
         today = self.get_today_interactions(day_start_ts)
         if not today:
             return "I didn't really talk to anyone today."
 
-        people = self.get_unique_people_today(day_start_ts)
-        count = len(people)
+        count = self.people_met_count(day_start_ts)
+        first = f"Today I met {count} {self._people_word(count)}"
+        mine = [i for i in today if partner is not None and i.person_name == partner]
+        if not mine:
+            return first + "."
+        others = count - 1
+        first += f": you and {others} {'other' if others == 1 else 'others'}." if others else ": you."
+        n = len(mine)
+        exchange = "a brief exchange" if n == 1 else "a conversation" if n <= 3 else "a long conversation"
+        tone = self._dominant_tone(mine)
+        return f"{first} I had {exchange} with you" + (f" — it felt {tone}." if tone != "neutral" else ".")
 
-        parts: List[str] = []
-        if count == 1:
-            parts.append(f"Today I met 1 person.")
-        else:
-            parts.append(f"Today I met {count} people.")
-
-        # Group interactions by person
-        by_person: Dict[str, List[SocialInteraction]] = {}
-        for interaction in today:
-            by_person.setdefault(interaction.person_name, []).append(interaction)
-
-        for name, interactions in by_person.items():
-            # Summarise the dominant tone across interactions with this person
-            tones = [i.emotional_tone for i in interactions]
-            dominant_tone = max(set(tones), key=tones.count)
-
-            sentiments = [i.sentiment for i in interactions if i.sentiment]
-            sentiment_text = sentiments[-1] if sentiments else ""
-
-            n = len(interactions)
-            if n == 1:
-                exchange_word = "a brief exchange"
-            elif n <= 3:
-                exchange_word = "a conversation"
-            else:
-                exchange_word = "a long conversation"
-
-            line = f"I had {exchange_word} with {name}"
-            if dominant_tone != "neutral":
-                line += f" — it felt {dominant_tone}"
-            if sentiment_text:
-                line += f". {sentiment_text}"
-            else:
-                line += "."
-            parts.append(line)
-
-        return " ".join(parts)
-
-    def format_for_prompt(self, day_start_ts: Optional[float] = None, names: bool = True) -> str:
+    def format_for_prompt(self, day_start_ts: Optional[float] = None, partner: Optional[str] = None) -> str:
         """Short context block suitable for injection into LLM prompts.
 
-        ``names=False`` leaves out who she met: use it for prompts whose
-        output everyone can read, such as her thoughts on the shared timeline.
+        Nobody is ever named but ``partner``, the person the prompt is for,
+        and only as "you": everyone else she met today is an anonymous count.
+        Without a partner (her own thoughts, which every account can read)
+        nobody is named at all and the tone is that of the whole day.
         """
         count = self.people_met_count(day_start_ts)
         if count == 0:
             return "Social interactions today: none so far."
-        people = self.get_unique_people_today(day_start_ts)
         today = self.get_today_interactions(day_start_ts)
-        tones = [i.emotional_tone for i in today]
-        dominant = max(set(tones), key=tones.count) if tones else "neutral"
-        who = f" ({', '.join(people)})" if names else ""
-        return (
-            f"Social interactions today: met {count} "
-            f"{'person' if count == 1 else 'people'}"
-            f"{who}. Overall tone: {dominant}."
-        )
+        text = f"Social interactions today: met {count} {self._people_word(count)}"
+        if partner is None:
+            return f"{text}. Overall tone: {self._dominant_tone(today)}."
+        mine = [i for i in today if i.person_name == partner]
+        if not mine:
+            return f"{text}, not counting you."
+        others = count - 1
+        text += f" (you and {others} other {self._people_word(others)})" if others else " (only you)"
+        # The tone is only ever theirs: another person's tone is part of their conversation.
+        return f"{text}. With you it has felt {self._dominant_tone(mine)}."
 
     # -- stats & serialization ----------------------------------------------
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self, partner: Optional[str] = None) -> Dict[str, Any]:
+        """Counts anyone may see, and ``partner``'s own recent interactions.
+
+        Nobody else's name, tone or feeling is included.
+        """
+        stats: Dict[str, Any] = {
+            "total_interactions": len(self.interactions),
+            "people_met_today": self.people_met_count(),
+        }
+        if partner is not None:
+            stats["with_you"] = [
+                {k: v for k, v in i.to_dict().items() if k != "person_name"}
+                for i in self.interactions if i.person_name == partner
+            ][-5:]
+        return stats
+
+    def get_full_stats(self) -> Dict[str, Any]:
+        """Everything, names included: for the admin's Debug Info page only,
+        never for a prompt or a page another account sees."""
         return {
             "total_interactions": len(self.interactions),
             "people_met_today": self.people_met_count(),
@@ -280,10 +284,11 @@ class SocialInteractionTracker:
     @staticmethod
     def _auto_sentiment(person_name: str, tone: str) -> str:
         """Generate a simple automatic sentiment string."""
+        # Nameless, so a feeling never says who it was about.
         if tone == "warm":
-            return f"I felt good about talking to {person_name}"
+            return "I felt good about that conversation"
         elif tone == "tense":
-            return f"The interaction with {person_name} left me feeling uneasy"
+            return "That conversation left me feeling uneasy"
         return ""
 
     @staticmethod

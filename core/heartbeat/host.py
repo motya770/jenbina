@@ -21,7 +21,7 @@ from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAIT, WAKE,
     RhythmConfig, Situation, Step, beats_today, decide, lost_time, next_beat_at,
 )
-from core.heartbeat.store import BeingStore, make_owner_id
+from core.heartbeat.store import BeingStore, address_name, make_owner_id
 from core.memory.autobiography import Autobiography, life_day, day_start, look_back, make_day_review
 from core.person.person import Person
 from core.simulation_runner import run_single_iteration_headless
@@ -66,6 +66,14 @@ class ChatTurn:
     last_responses: dict
     history: list
     event_log: LifeEventLog
+    # How she addresses this person; their key identifies them.
+    display_name: str = "User"
+
+
+def holds_key(person, key: str) -> bool:
+    """Whether ``person`` already keeps anything under ``key``."""
+    check = getattr(type(person), "holds_person_key", None)
+    return check is not None and check(person, key) is True
 
 
 @dataclass
@@ -663,7 +671,8 @@ class JenbinaHost:
 
     def _turn(self, user: dict, woken: bool = False) -> ChatTurn:
         return ChatTurn(self.person_key(user), user["id"], woken,
-                        self.situation.last_responses, self.situation.history, self.event_log)
+                        self.situation.last_responses, self.situation.history, self.event_log,
+                        address_name(user))
 
     @contextmanager
     def chat_turn(self, user: dict) -> Iterator[ChatTurn]:
@@ -753,9 +762,12 @@ class JenbinaHost:
             return "done" if self._beat(now) else "failed"
 
     def person_key(self, user: dict) -> str:
+        """The account's permanent key (see ``BeingStore.person_key``); a key
+        that already holds any of her data is never given to a new account."""
         user_id = user["id"]
         if user_id not in self._people:
-            self._people[user_id] = self.store.person_key(user_id, user.get("display_name"))
+            self._people[user_id] = self.store.person_key(
+                user_id, user.get("display_name"), taken=lambda key: holds_key(self.person, key))
         return self._people[user_id]
 
     def save(self) -> None:

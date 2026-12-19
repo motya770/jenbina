@@ -1,4 +1,11 @@
-"""Private conversation content must stay out of another person's prompts."""
+"""One person never gets anything from another person's conversation: not
+their words, not what she said to them, and not who they are.
+
+Every prompt built for one person (chat reply, emotion analysis, insight,
+greetings, proactive message) names only that person; everyone else is an
+anonymous count. Shared state a chat writes (curiosity, working memory,
+narrative, emotions, the timeline) holds no words and no names.
+"""
 
 import io
 import json
@@ -18,13 +25,17 @@ from core.interaction.chat_handler import (
     handle_chat_interaction,
 )
 from core.memory.conversation_memory import ChromaMemoryManager
+from core.heartbeat.host import ChatTurn
 from core.heartbeat.store import BeingStore
 from core.memory.autobiography import Autobiography, consolidation_prompt, look_back
 from core.person.person import Person
-from core.timeline import LifeEventLog, make_action
+from core.timeline import EventLog, LifeEventLog, make_action
 
 
 SECRETS = ["ANN-MESSAGE-TEXT", "ANN-BELIEF", "ANN-DOSSIER-FACT"]
+# Who Ann is: her name (here also her key, as in a key registered before
+# keys came from the account id) and anything that counts her alone.
+ANN_IDENTITY = ["Ann", "most_active", "message_count", "outsider"]
 
 
 def two_people():
@@ -45,32 +56,40 @@ def two_people():
 
 
 class CapturingLLM:
-    def __init__(self):
+    def __init__(self, content="ok"):
         self.prompts = []
         self.calls = []
+        self.content = content
 
     def invoke(self, messages):
         contents = [message.content for message in messages]
         self.calls.append(contents)
         self.prompts.extend(contents)
-        return SimpleNamespace(content="ok")
+        return SimpleNamespace(content=self.content)
+
+
+def chat(person, llm, key, text, name=None, user_id=2, conversation_context=None):
+    """One chat turn for the person under ``key``, as the app takes it."""
+    return handle_chat_interaction(
+        st=MagicMock(), llm=llm, needs_response={}, world_description="{}",
+        action_decision={}, user_input=text,
+        person_state=person.get_current_state(partner=key),
+        conversation_context=conversation_context, memory_manager=None,
+        user_id=user_id, person=person, conversation_partner_name=key,
+        partner_display_name=name,
+    )
 
 
 class TestNothingCrossesBetweenPeople(unittest.TestCase):
-    def assert_clean(self, llm):
+    def assert_clean(self, llm, forbidden=()):
         sent = "\n".join(llm.prompts)
         self.assertTrue(sent)
-        for secret in SECRETS:
+        for secret in SECRETS + ANN_IDENTITY + list(forbidden):
             self.assertNotIn(secret, sent)
 
     def chat_with_bob(self, person, llm):
-        return handle_chat_interaction(
-            st=MagicMock(), llm=llm, needs_response={}, world_description="{}",
-            action_decision={}, user_input="what did you do today?",
-            person_state=person.get_current_state(partner="Bob"),
-            conversation_context="Bob: hello from Bob", memory_manager=None,
-            user_id=2, person=person, conversation_partner_name="Bob",
-        )
+        return chat(person, llm, "Bob", "what did you do today?",
+                    conversation_context="Bob: hello from Bob")
 
     def test_chat_reply_and_insight_prompts(self):
         person = two_people()
@@ -84,7 +103,25 @@ class TestNothingCrossesBetweenPeople(unittest.TestCase):
             {"job": "baker"}, person_key="Bob",
         ))
         self.assert_clean(llm)
-        self.assertIn("Ann", "\n".join(llm.prompts))
+
+    def test_an_anonymous_social_life_still_reaches_her(self):
+        person = two_people()
+        person.receive_message("Carol", "CAROL-MESSAGE-TEXT")
+        person.social_interaction_tracker.record_chat("Carol", "tense")
+        llm = CapturingLLM()
+        self.chat_with_bob(person, llm)
+        reply = "\n".join(llm.calls[-1])
+        # She met two other people today and can say so, without saying who
+        # or how it went with them.
+        self.assertIn("met 2 people, not counting you", reply)
+        self.assertIn("'other_people': 2", reply)
+        self.assertIn("'total_messages': 4", reply)   # three people's messages: no one's own count
+        person.social_interaction_tracker.record_chat("Bob", "neutral")
+        later = CapturingLLM()
+        self.chat_with_bob(person, later)
+        self.assertIn("(you and 2 other people)", "\n".join(later.calls[-1]))
+        self.assert_clean(later, forbidden=["Carol", "CAROL-MESSAGE-TEXT", "tense"])
+        self.assert_clean(llm, forbidden=["Carol", "CAROL-MESSAGE-TEXT", "tense"])
 
     def test_second_message_subtle_insight_prompt(self):
         person = two_people()
@@ -105,7 +142,6 @@ class TestNothingCrossesBetweenPeople(unittest.TestCase):
         self.assertIn("hello from Bob", insight_prompt)
         self.assertIn("baker", insight_prompt)
         self.assert_clean(llm)
-        self.assertIn("Ann", "\n".join(llm.prompts))
 
     def test_greeting_prompts(self):
         for generate in (
@@ -128,14 +164,119 @@ class TestNothingCrossesBetweenPeople(unittest.TestCase):
         )
         self.assertEqual(result, "ok")
         self.assertEqual(len(llm.calls), 1)
+        self.assertIn("met 1 person, not counting you", "\n".join(llm.prompts))
         self.assert_clean(llm)
-        self.assertIn("Ann", "\n".join(llm.prompts))
+
+    def test_state_for_a_partner_or_for_nobody_identifies_no_one_else(self):
+        person = two_people()
+        for partner in ("Bob", None):
+            with self.subTest(partner=partner):
+                state = json.dumps(person.get_current_state(partner=partner), default=str)
+                for secret in SECRETS + ANN_IDENTITY:
+                    self.assertNotIn(secret, state)
+        self.assertNotIn("Bob", json.dumps(person.get_current_state(), default=str))
 
     def test_unfiltered_state_would_leak(self):
         person = two_people()
         self.assertIn("ANN-BELIEF", json.dumps(person.social_cognition.get_stats(), default=str))
         self.assertIn("ANN-DOSSIER-FACT", json.dumps(person.social_cognition.get_stats(), default=str))
         self.assertIn("ANN-MESSAGE-TEXT", person.conversations["Ann"].messages[0].content)
+        # The admin's Debug Info page sees who she met; nobody else does.
+        self.assertIn("Ann", json.dumps(person.social_interaction_tracker.get_full_stats()))
+
+    def test_nothing_is_printed_of_either_person(self):
+        person = two_people()
+        llm = CapturingLLM()
+        person.init_insight_system(llm)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.chat_with_bob(person, llm)
+        for secret in SECRETS + ["Ann", "Bob", "baker", "what did you do today"]:
+            self.assertNotIn(secret, out.getvalue())
+
+
+class TestAChatLeavesNothingInSharedState(unittest.TestCase):
+    """What a chat turn writes that a later prompt for someone else, a beat
+    or the shared timeline reads: no words and no name."""
+
+    SECRET = "ANN-MESSAGE-TEXT I am ANN-BELIEF and I love ANN-HOBBY. Thank you!"
+
+    def shared(self, person, log):
+        return json.dumps({
+            "curiosity": person.curiosity_system.to_dict(),
+            "working_memory": person.working_memory.to_dict(),
+            "self_narrative": person.self_narrative.to_dict(),
+            "emotions": person.emotion_system.to_dict(),
+            "needs": person.maslow_needs.to_dict(),
+            "social_day": person.social_interaction_tracker.format_for_prompt(),
+            "social_stats": person.social_interaction_tracker.get_stats(),
+            "sentiments": [i.sentiment for i in person.social_interaction_tracker.interactions],
+            "timeline": [(e.kind, e.title, e.detail) for e in log.recent(100)],
+        }, default=str)
+
+    def test_annes_turn_reaches_no_shared_state_and_no_later_prompt_for_bob(self):
+        from core.ui import chat as chat_ui
+        person = two_people()
+        log = EventLog()
+        llm = CapturingLLM()
+        result = chat(person, llm, "Ann", self.SECRET, name="Ann", user_id=1)
+        person.send_message("Ann", result["assistant_response"])
+        feeling = CapturingLLM(content='{"joy": 20, "trust": 10}')
+        with patch.object(chat_ui, "st", MagicMock()):
+            chat_ui._feel_and_credit(person, feeling, "Ann", self.SECRET, "ANN-REPLY-TEXT",
+                                     ChatTurn("Ann", 1, False, {}, [], log, "Ann"))
+        self.assertIn(self.SECRET, "\n".join(feeling.prompts))     # her own turn reads her own words
+        self.assertTrue(log.recent(10))                             # the mood shift is on the timeline
+        shared = self.shared(person, log)
+        for secret in SECRETS + ["ANN-HOBBY", "ANN-REPLY-TEXT", "Ann"]:
+            self.assertNotIn(secret, shared)
+
+        bob = CapturingLLM()
+        chat(person, bob, "Bob", "what did you do today?")
+        sent = "\n".join(bob.prompts)
+        for secret in SECRETS + ["ANN-HOBBY", "ANN-REPLY-TEXT"] + ANN_IDENTITY:
+            self.assertNotIn(secret, sent)
+        self.assertIn("met 1 person, not counting you", sent)
+
+
+class TestTwoAccountsWithOneName(unittest.TestCase):
+    """Two people both called Alex: two keys, two conversations, two models."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = BeingStore(os.path.join(temporary.name, "being.db"))
+        self.person = two_people()
+        self.first = self.store.person_key(1, "Alex", taken=self.person.holds_person_key)
+        self.second = self.store.person_key(2, "Alex", taken=self.person.holds_person_key)
+
+    def test_they_never_share_a_key_and_their_name_is_not_one(self):
+        self.assertNotEqual(self.first, self.second)
+        self.assertNotIn("Alex", self.first + self.second)
+        # Renaming changes nothing: the key belongs to the account.
+        self.assertEqual(self.store.person_key(2, "Ann"), self.second)
+        self.assertEqual(self.store.person_key(3, "Ann"), "user:3")
+
+    def test_each_alex_gets_only_their_own_conversation(self):
+        person = self.person
+        person.receive_message(self.first, "FIRST-ALEX-TEXT")
+        model = person.social_cognition.get_or_create_model(self.first)
+        model.user_dossier = {"job": "FIRST-ALEX-JOB"}
+        first_llm = CapturingLLM()
+        chat(person, first_llm, self.first, "I am FIRST-ALEX-BELIEF", name="Alex", user_id=1)
+
+        second = CapturingLLM()
+        chat(person, second, self.second, "hello, who am I?", name="Alex", user_id=2)
+        generate_first_greeting(person, second, "Alex", person_key=self.second)
+        generate_return_greeting(person, second, 30.0, "Alex", person_key=self.second)
+        generate_proactive_message(person, second, {}, display_name="Alex", person_key=self.second)
+        sent = "\n".join(second.prompts)
+        self.assertIn("Alex", sent)                      # addressed by name
+        for secret in ["FIRST-ALEX-TEXT", "FIRST-ALEX-JOB", "FIRST-ALEX-BELIEF", self.first,
+                       "Alex (2)"] + SECRETS + ANN_IDENTITY:
+            self.assertNotIn(secret, sent)
+        self.assertNotIn("FIRST-ALEX-BELIEF", json.dumps(
+            person.social_cognition.get_or_create_model(self.second).to_dict()))
 
 
 class TestRecallStaysWithItsOwner(unittest.TestCase):
