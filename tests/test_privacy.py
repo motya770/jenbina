@@ -1,9 +1,14 @@
 """Private conversation content must stay out of another person's prompts."""
 
+import io
 import json
+import os
+import shutil
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from core.interaction.chat_handler import (
     generate_first_greeting,
@@ -11,6 +16,7 @@ from core.interaction.chat_handler import (
     generate_return_greeting,
     handle_chat_interaction,
 )
+from core.memory.conversation_memory import ChromaMemoryManager
 from core.person.person import Person
 
 
@@ -126,3 +132,40 @@ class TestNothingCrossesBetweenPeople(unittest.TestCase):
         self.assertIn("ANN-BELIEF", json.dumps(person.social_cognition.get_stats(), default=str))
         self.assertIn("ANN-DOSSIER-FACT", json.dumps(person.social_cognition.get_stats(), default=str))
         self.assertIn("ANN-MESSAGE-TEXT", person.conversations["Ann"].messages[0].content)
+
+
+class TestRecallStaysWithItsOwner(unittest.TestCase):
+    """Recall searches by meaning, but only ever within one person's messages."""
+
+    def test_near_identical_message_from_another_person_is_not_recalled(self):
+        data_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data_dir, ignore_errors=True)
+        with patch.dict(os.environ, {"JENBINA_DATA_DIR": data_dir}), \
+                redirect_stdout(io.StringIO()):
+            manager = ChromaMemoryManager(embeddings_provider="simple")
+
+            def chat(user_id, text, name):
+                llm = CapturingLLM()
+                handle_chat_interaction(
+                    st=MagicMock(), llm=llm, needs_response={}, world_description="{}",
+                    action_decision={}, user_input=text, memory_manager=manager,
+                    user_id=user_id, conversation_partner_name=name,
+                )
+                return "\n".join(llm.prompts)
+
+            chat(1, "My secret is ANN-MESSAGE-TEXT", "Ann")
+            # Bob sends Ann's words twice: his second turn may recall his
+            # first, and must never recall Ann's.
+            chat(2, "My secret is ANN-MESSAGE-TEXT.", "Bob")
+            sent = chat(2, "My secret is ANN-MESSAGE-TEXT", "Bob")
+            # Ann's own next turn does recall her message.
+            own = chat(1, "My secret is ANN-MESSAGE-TEXT", "Ann")
+
+        def recalled(prompt):
+            return [line.split(": ", 1)[1] for line in prompt.splitlines()
+                    if line.startswith("- (")]
+
+        self.assertIn("My secret is ANN-MESSAGE-TEXT.", recalled(sent))
+        self.assertNotIn("My secret is ANN-MESSAGE-TEXT", recalled(sent))
+        self.assertIn("My secret is ANN-MESSAGE-TEXT", recalled(own))
+        self.assertNotIn("My secret is ANN-MESSAGE-TEXT.", recalled(own))

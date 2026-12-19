@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.heartbeat.host import ChatTurn
+from core.interaction.chat_handler import RECENT_CONTEXT_MESSAGES
 from core.interaction.guardrails import BLOCKED_MESSAGE_TYPE
 from core.person.person import Person
 from core.timeline import EventLog
@@ -173,7 +174,7 @@ class TestHandleUserInput(unittest.TestCase):
         self.assertIn("BOB-BELIEF", state)
         self.assertEqual([msg.content for msg in person.conversations["Bob (2)"].messages], ["hi", "hey"])
         self.assertNotIn("Bob", person.conversations)
-        db.get_messages.assert_called_once_with(2, limit=200)
+        db.get_messages.assert_called_once_with(2, limit=RECENT_CONTEXT_MESSAGES)
         self.assertEqual(db.store_message.call_args_list[0].args, (2, "Bob", "hi", "user_message"))
         self.assertEqual(db.store_message.call_args_list[1].args, (2, "Jenbina", "hey", "jenbina_response"))
 

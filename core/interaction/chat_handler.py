@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from langchain.schema import HumanMessage, SystemMessage
 from ..memory.conversation_memory import ChromaMemoryManager
 from .guardrails import (
@@ -8,6 +9,89 @@ from .guardrails import (
     make_refusal_response,
     JENBINA_SYSTEM_PROMPT,
 )
+
+# The conversation shown to her on each turn: the newest messages with this
+# person, at most this many, and at most this many characters in all (the
+# oldest are dropped first and a message is never cut).
+RECENT_CONTEXT_MESSAGES = 30
+RECENT_CONTEXT_CHARS = 8000
+# How many older messages with this person she recalls because they relate
+# to the new one (searched by meaning, outside the recent window).
+RECALLED_MEMORIES = 3
+
+
+def recent_conversation_window(messages, max_messages=RECENT_CONTEXT_MESSAGES,
+                               max_chars=RECENT_CONTEXT_CHARS):
+    """``"sender: content"`` lines for the newest stored messages, oldest first.
+
+    ``messages`` are SQLite rows, oldest first. Blocked messages are left
+    out. At most ``max_messages`` lines are kept, then the oldest are dropped
+    until the lines (joined by newlines) fit in ``max_chars``. A line is
+    never cut, and the newest one is always kept.
+    """
+    lines = [
+        f"{msg['sender']}: {msg['content']}"
+        for msg in (messages or [])
+        if msg.get("message_type") != BLOCKED_MESSAGE_TYPE
+    ][-max_messages:] if max_messages > 0 else []
+    kept, used = [], 0
+    for line in reversed(lines):
+        cost = len(line) + (1 if kept else 0)
+        if kept and used + cost > max_chars:
+            break
+        kept.append(line)
+        used += cost
+    kept.reverse()
+    return kept
+
+
+def _when_said(timestamp, now=None):
+    """Roughly how long ago an ISO timestamp was, in words."""
+    try:
+        then = datetime.fromisoformat(str(timestamp))
+    except (TypeError, ValueError):
+        return "some time ago"
+    hours = ((now or datetime.now()) - then).total_seconds() / 3600
+    if hours < 1:
+        return "less than an hour ago"
+    if hours < 24:
+        n = int(hours)
+        return f"about {n} hour{'s' if n != 1 else ''} ago"
+    days = int(hours / 24)
+    if days < 2:
+        return "yesterday"
+    if days < 14:
+        return f"{days} days ago"
+    if days < 60:
+        return f"about {days // 7} weeks ago"
+    months = days // 30
+    return f"about {months} month{'s' if months != 1 else ''} ago"
+
+
+def recalled_memories(docs, conversation_context, limit=RECALLED_MEMORIES):
+    """The recalled docs not already shown in the recent conversation."""
+    shown = conversation_context or ""
+    fresh = []
+    for doc in docs or []:
+        content = (doc.get("content") or "").strip()
+        if content and content not in shown:
+            fresh.append(doc)
+        if len(fresh) == limit:
+            break
+    return fresh
+
+
+def format_recalled_memories(docs, now=None):
+    """One line per recalled memory: when, who said it, and what."""
+    speakers = {"user_message": "They said", "jenbina_response": "I said"}
+    lines = []
+    for doc in docs:
+        metadata = doc.get("metadata") or {}
+        who = speakers.get(metadata.get("message_type"), "Said")
+        when = _when_said(metadata.get("timestamp"), now)
+        lines.append(f"- ({when}) {who}: {doc['content']}")
+    return "\n".join(lines)
+
 
 def basic_needs_to_json(basic_needs):
     """Convert BasicNeeds object to JSON-serializable format"""
@@ -278,6 +362,7 @@ def handle_chat_interaction(
             }
 
         # Store user message in Chroma (only after passing the injection guard)
+        embedding_id = None
         if memory_manager:
             print(f"Storing user message in memory ({len(user_input)} chars)")
 
@@ -293,25 +378,28 @@ def handle_chat_interaction(
         else:
             print("❌ No memory manager available for storing user message")
 
-        # Get relevant context from Chroma
+        # Recall older messages with this person that relate to this one.
         relevant_context = ""
         relevant_context_docs = []
         if memory_manager:
-            print("Retrieving relevant context for the message")
-            relevant_context_docs = memory_manager.retrieve_relevant_context(
-                person_name=chroma_person,
-                current_message=user_input,
-                top_k=3
-            )
-            
+            print("Recalling related memories for the message")
+            try:
+                candidates = memory_manager.retrieve_relevant_context(
+                    person_name=chroma_person,
+                    current_message=user_input,
+                    # Room for the ones the recent window already shows.
+                    top_k=RECALLED_MEMORIES + RECENT_CONTEXT_MESSAGES,
+                    exclude_ids=[embedding_id] if embedding_id else None,
+                )
+            except Exception as e:
+                print(f"Recalling memories failed: {type(e).__name__}")
+                candidates = []
+            relevant_context_docs = recalled_memories(candidates, conversation_context)
             if relevant_context_docs:
-                print(f"Found {len(relevant_context_docs)} recent context documents")
-                relevant_context = "\n".join([
-                    f"Recent message: {doc['content']}"
-                    for doc in relevant_context_docs
-                ])
+                print(f"Recalled {len(relevant_context_docs)} older memories")
+                relevant_context = format_recalled_memories(relevant_context_docs)
             else:
-                print("No recent context found")
+                print("No older memories recalled")
         else:
             print("No memory manager available")
         
@@ -322,7 +410,10 @@ def handle_chat_interaction(
             context_parts.append(f"Current State: {person_state}")
         
         if relevant_context:
-            context_parts.append(f"Recent Conversation History:\n{relevant_context}")
+            context_parts.append(
+                "Older moments with this person that relate to what they just said "
+                f"(not part of the recent conversation):\n{relevant_context}"
+            )
 
             # Show the actual context being used (for debugging)
             if debug_mode:

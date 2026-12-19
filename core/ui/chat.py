@@ -2,10 +2,12 @@
 import streamlit as st
 from datetime import datetime
 from core.interaction.chat_handler import (
+    RECENT_CONTEXT_MESSAGES,
     handle_chat_interaction,
     generate_first_greeting,
     generate_return_greeting,
     history_context,
+    recent_conversation_window,
 )
 from core.emotions.emotion_analysis_chain import analyze_emotion_impact
 from core.interaction.guardrails import BLOCKED_MESSAGE_TYPE, check_injection
@@ -145,16 +147,13 @@ def handle_user_input(person, llm, memory_manager, debug_mode, user_input, turn:
             user_db.store_message(user_id, _get_user_display_name(), user_input,
                                   BLOCKED_MESSAGE_TYPE if blocked else "user_message")
 
-        # Get conversation history for context (last 200 messages from SQLite)
+        # The recent conversation with this person, bounded in messages and
+        # characters; older moments come back through recall when they relate.
         update_system_stage("remembering…")
         recent_context = ""
         if user_db and user_id:
-            db_messages = user_db.get_messages(user_id, limit=200)
-            recent_context = "\n".join([
-                f"{msg['sender']}: {msg['content']}"
-                for msg in db_messages
-                if msg.get("message_type") != BLOCKED_MESSAGE_TYPE
-            ])
+            db_messages = user_db.get_messages(user_id, limit=RECENT_CONTEXT_MESSAGES)
+            recent_context = "\n".join(recent_conversation_window(db_messages))
 
         # Recent actions from the simulation history
         recent_actions, _ = history_context(turn.history)
