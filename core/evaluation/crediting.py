@@ -1,10 +1,12 @@
 """Score any resolver of a chosen action against the labelled cases.
 
 A resolver maps a chosen action to a label: an action key, a destination, or
-``None``. Today the beat uses two text heuristics (``match_action_key`` and
-``_detect_location_from_action``); a later resolver may read the whole
-decision dict instead. Both plug in here: pass ``takes="decision"`` for a
-resolver that is given ``{"chosen_action": text, ...}``.
+``None``. The text heuristics (``match_action_key`` and
+``_detect_location_from_action``) read the sentence; the beat's resolvers
+(``resolve_action_key`` and ``resolve_destination``) read the whole decision
+dict and use the heuristics only as a fallback. Both plug in here: pass
+``takes="decision"`` for a resolver that is given ``{"chosen_action": text,
+...}``, and ``decision_of`` to choose which decision each case becomes.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from typing import Any, Callable, Iterable, Literal, Optional
 from .action_cases import ACTION_CASES, LabelledAction
 
 Resolver = Callable[[Any], Optional[str]]
+DecisionOf = Callable[[LabelledAction], dict]
 Target = Literal["key", "destination"]
 NONE_LABEL = "None"
 
@@ -62,11 +65,14 @@ def score(
     target: Target = "key",
     cases: Iterable[LabelledAction] = ACTION_CASES,
     takes: Literal["text", "decision"] = "text",
+    decision_of: Optional[DecisionOf] = None,
 ) -> CreditingScore:
     """Run ``resolver`` on every case and compare with its ``target`` label.
 
-    A resolver that raises is scored as answering ``None`` for that case,
-    so one bad sentence cannot hide the rest of the result.
+    With ``takes="decision"`` the resolver is given ``decision_of(case)``,
+    by default ``case.decision`` (the sentence alone). A resolver that raises
+    is scored as answering ``None`` for that case, so one bad sentence cannot
+    hide the rest of the result.
     """
     if target not in ("key", "destination"):
         raise ValueError(f"Unknown target {target!r}: use 'key' or 'destination'.")
@@ -75,7 +81,10 @@ def score(
     misses: list[Miss] = []
     for case in cases:
         expected = getattr(case, target)
-        argument = case.decision if takes == "decision" else case.text
+        if takes == "decision":
+            argument = decision_of(case) if decision_of is not None else case.decision
+        else:
+            argument = case.text
         try:
             got = resolver(argument)
         except Exception:  # noqa: BLE001 - a crashing resolver is a wrong answer
@@ -104,6 +113,46 @@ def score_current() -> tuple[CreditingScore, CreditingScore]:
     """Key and destination scores of today's heuristics on all cases."""
     keys, places = current_resolvers()
     return score(keys, "key"), score(places, "destination")
+
+
+def labelled_decision(case: LabelledAction) -> dict:
+    """The case as a decision that names its labelled category and destination."""
+    return {"chosen_action": case.text, "action_category": case.key or "none",
+            "destination": case.destination}
+
+
+def invalid_decision(case: LabelledAction) -> dict:
+    """The case as a decision whose category and destination are both unusable."""
+    return {"chosen_action": case.text, "action_category": "self-care", "destination": "somewhere nearby"}
+
+
+# The decisions the beat's resolver is scored on: (name, how a case becomes one).
+DECISION_VARIANTS: tuple[tuple[str, Optional[DecisionOf]], ...] = (
+    ("fields labelled", labelled_decision),
+    ("fields missing", None),
+    ("fields invalid", invalid_decision),
+)
+
+
+def decision_resolvers() -> tuple[Resolver, Resolver]:
+    """The beat's resolvers of a whole decision: (action key, destination)."""
+    from core.simulation_runner import resolve_action_key, resolve_destination
+    return resolve_action_key, resolve_destination
+
+
+def score_decisions() -> dict[str, tuple[CreditingScore, CreditingScore]]:
+    """Key and destination scores of the beat's resolver for each decision variant.
+
+    With the labelled fields it must be right every time (the plumbing);
+    with them missing or invalid it falls back to the text heuristics and
+    must score exactly what they do.
+    """
+    keys, places = decision_resolvers()
+    return {
+        name: (score(keys, "key", takes="decision", decision_of=make),
+               score(places, "destination", takes="decision", decision_of=make))
+        for name, make in DECISION_VARIANTS
+    }
 
 
 def format_score(result: CreditingScore, show_misses: int = 0) -> str:

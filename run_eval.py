@@ -2,7 +2,9 @@
 """Measure how Jenbina behaves, so a change to her mind can be compared.
 
 Part A scores how her chosen actions are credited (action key and
-destination) on labelled sentences. Part B replays N steps of her life with
+destination) on labelled sentences: first the text heuristics alone, then
+the beat's resolver on decisions that carry the labelled fields, none, or
+invalid ones (the last two fall back to the heuristics). Part B replays N steps of her life with
 a scripted LLM and prints behaviour metrics. Neither needs an API key.
 
 Usage:
@@ -24,7 +26,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from core.evaluation import average, compute_metrics, format_score, format_table, replay, score_current
+from core.evaluation import (
+    average, compute_metrics, format_score, format_table, replay, score_current, score_decisions,
+)
 
 
 def live_llm():
@@ -51,8 +55,14 @@ def main(argv: list[str] | None = None) -> int:
 
     keys, places = score_current()
     print("Part A: crediting of chosen actions")
+    print("From the sentence (match_action_key, _detect_location_from_action):")
     print(format_score(keys, args.misses))
     print(format_score(places, args.misses))
+    decisions = score_decisions()
+    print("\nFrom the decision (resolve_consequences; falls back to the sentence):")
+    for name, (key_score, place_score) in decisions.items():
+        print(f"  {name:<16} key {key_score.correct}/{key_score.total} = {key_score.accuracy:.1%}   "
+              f"destination {place_score.correct}/{place_score.total} = {place_score.accuracy:.1%}")
 
     seeds = args.seeds or [args.seed]
     runs = []
@@ -69,7 +79,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
-            json.dump({"crediting": {"key": keys.to_dict(), "destination": places.to_dict()},
+            json.dump({"crediting": {"key": keys.to_dict(), "destination": places.to_dict(),
+                                     "decisions": {name: {"key": k.to_dict(), "destination": d.to_dict()}
+                                                   for name, (k, d) in decisions.items()}},
                        "replay": {"beats": args.beats, "minutes": args.minutes, "live": args.live,
                                   "runs": runs, "summary": summary}}, handle, indent=2)
         print(f"\nWrote {args.json}")

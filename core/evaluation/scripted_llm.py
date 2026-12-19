@@ -11,7 +11,13 @@ The decision is a small policy spread over the three decision prompts: the
 world prompt offers actions drawn from the labelled cases, the assessment
 reads her needs, time and recent actions, the deliberation weighs the
 offered actions against them, and the decision takes the best candidate
-most of the time. A prompt with no known marker raises
+most of the time. The decision also gives the structured fields the decide
+prompt asks for, from what the scripted LLM knows: the labelled key and
+destination of the action it picked (so crediting through them is an upper
+bound a live LLM can only approach), ``plan_step`` and the goal and lesson
+ids it judges by the rules in ``_structure``. At ``structure_error_rate``
+it leaves out or garbles one field, so the fallback to the sentence keeps
+being exercised. A prompt with no known marker raises
 ``UnknownPromptError`` and is also kept in ``unknown``, because several
 chains swallow exceptions from the LLM.
 """
@@ -27,6 +33,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from core.needs.maslow_decision_chain import action_effects
 from core.needs.maslow_needs import MaslowNeedsSystem
 
 from .action_cases import ACTION_CASES, HOME, LabelledAction
@@ -87,6 +94,17 @@ _NIGHT_WORDS = {"bed": {"evening", "night"}, "night": {"evening", "night"}, "ton
                 "evening": {"evening", "night"}, "dinner": {"evening"}, "sleep": {"evening", "night"},
                 "lights": {"evening", "night"}}
 _SAFETY_KEYS = {"find_safety", "seek_protection", "find_shelter", "establish_routine", "create_order"}
+
+# The needs each action key mainly serves: the two largest effects in the
+# executor's table. A goal or plan whose need is among them is served.
+SERVES: dict[str, frozenset[str]] = {
+    key: frozenset(sorted(effects, key=effects.get, reverse=True)[:2])
+    for key, effects in action_effects(30.0).items()
+}
+# How a structured field is spoilt when the reply is made imperfect: left
+# out, or given a value the beat cannot use.
+_GARBLED = {"action_category": "self-care", "destination": "somewhere nearby", "plan_step": "maybe",
+            "goal_ids": "all of them", "lesson_ids": "yes"}
 
 
 class UnknownPromptError(RuntimeError):
@@ -157,8 +175,9 @@ class ScriptedLLM:
     """A seeded, prompt-recognising LLM double for replaying beats."""
 
     def __init__(self, seed: int = 0, cases: tuple[LabelledAction, ...] = ACTION_CASES,
-                 actions_per_scene: int = 8):
+                 actions_per_scene: int = 8, structure_error_rate: float = 0.1):
         self.seed = seed
+        self.structure_error_rate = structure_error_rate
         self.cases = cases
         self.actions_per_scene = actions_per_scene
         # The host attaches its mind-lock handler here; nothing else reads it.
@@ -166,6 +185,7 @@ class ScriptedLLM:
         self.calls: Counter = Counter()
         self.unknown: list[str] = []
         self._labels: dict[str, Optional[str]] = {}
+        self._destinations: dict[str, Optional[str]] = {}
         self._lock = threading.Lock()
 
     # -- the LLM interface -------------------------------------------------
@@ -239,7 +259,9 @@ class ScriptedLLM:
         rng.shuffle(actions)
         with self._lock:
             for case_text in actions:
-                self._labels[case_text] = next(c.key for c in self.cases if c.text == case_text)
+                case = next(c for c in self.cases if c.text == case_text)
+                self._labels[case_text] = case.key
+                self._destinations[case_text] = case.destination
         return {
             "list_of_descriptions": [
                 f"It is {time_of_day} at {place}.",
@@ -357,14 +379,65 @@ class ScriptedLLM:
         roll = rng.random()
         index = 0 if roll < 0.75 or len(candidates) == 1 else (1 if roll < 0.92 or len(candidates) == 2 else 2)
         chosen = candidates[index]["action"]
-        return {
+        decision = {
             "chosen_action": chosen,
             "reasoning": "It answers my most pressing need without repeating what I just did.",
             "world_state_influence": "What is open nearby and the time of day.",
             "emotional_influence": "I feel steady enough to follow through.",
             "lessons_applied": [],
-            "goals_advanced": [],
             "confidence": round(rng.uniform(0.5, 0.9), 2),
+        }
+        decision.update(self._structure(chosen, text))
+        if rng.random() < self.structure_error_rate:
+            field = rng.choice(sorted(_GARBLED))
+            if rng.random() < 0.5:
+                del decision[field]
+            else:
+                decision[field] = _GARBLED[field]
+        return decision
+
+    def _structure(self, chosen: str, text: str) -> dict:
+        """The structured fields for ``chosen``, judged simply.
+
+        * ``action_category`` and ``destination``: the labels of the case.
+        * ``plan_step``: ``follow`` when the action contains the step's
+          suggested action (the plan hint the deliberation favours) or its key
+          serves the need behind the plan's goal; ``defer`` otherwise; null
+          without a step.
+        * ``goal_ids``: the shown goals whose need (known from the goal's
+          wording, ``NEED_GOALS``) the action's key serves.
+        * ``lesson_ids``: the shown lessons that say an action with the same
+          labelled key left her better off.
+        """
+        with self._lock:
+            key = self._labels.get(chosen)
+            destination = self._destinations.get(chosen)
+        serves = SERVES.get(key or "", frozenset())
+        plan = _section(text, "Current plan step:\n", "\n\nActive goals")
+        hint = re.search(r"Suggested action: (.+)", plan)
+        plan_goal = re.search(r'Goal: "(.+)"', plan)
+        if hint is None:
+            plan_step = None
+        else:
+            plan_need = _GOAL_NEEDS.get(plan_goal.group(1).strip()) if plan_goal else None
+            hinted = hint.group(1).strip().lower() in chosen.lower()
+            plan_step = "follow" if hinted or plan_need in serves else "defer"
+        goal_ids = []
+        for line in _bullets(_section(text, "Active goals ([id] first):\n", "\n\nLessons")):
+            found = re.match(r"\[(g-\w+)\] \[\w+\] (.+?) \(progress", line)
+            if found and _GOAL_NEEDS.get(found.group(2)) in serves:
+                goal_ids.append(found.group(1))
+        lesson_ids = []
+        for line in _bullets(_section(text, "Lessons ([id] first):\n", "\n\nAction categories")):
+            found = re.match(r"\[(l-\w+)\] \[\w+\] (.+) leaves me better off \(", line)
+            if found and key is not None and self.label_for(found.group(2)) == key:
+                lesson_ids.append(found.group(1))
+        return {
+            "action_category": key or "none",
+            "destination": destination,
+            "plan_step": plan_step,
+            "goal_ids": goal_ids,
+            "lesson_ids": lesson_ids[:3],
         }
 
     def _answer_reflection(self, text: str, rng: random.Random) -> dict:
