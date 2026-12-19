@@ -1,4 +1,4 @@
-"""Tests for core/person.py — legacy Person, Message, and Conversation classes."""
+"""Tests for the Person, Message and Conversation classes of the core/person/ package (core/person/person.py)."""
 
 import unittest
 from datetime import datetime
@@ -65,7 +65,7 @@ class TestConversation(unittest.TestCase):
 
 
 class TestLegacyPerson(unittest.TestCase):
-    """Tests for the legacy Person class in core/person.py."""
+    """Tests for the Person class in core/person/person.py."""
 
     def test_default_name(self):
         p = Person()

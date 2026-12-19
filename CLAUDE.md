@@ -16,8 +16,6 @@ Jenbina is an open-source AGI (Artificial General Intelligence) simulation — a
 jenbina/
 ├── core/                        # Main application package
 │   ├── app.py                   # Streamlit entry point: the home screen (timeline + status rail)
-│   ├── engine.py                # Simulation engine (experimental)
-│   ├── person.py                # Person class definition
 │   ├── connect.py               # LLM provider connections
 │   ├── fix_llm_json.py          # JSON response fixing utility
 │   ├── log_capture.py           # Logging utilities
