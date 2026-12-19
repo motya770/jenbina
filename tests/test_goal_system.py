@@ -616,3 +616,119 @@ class TestGoalSystemIntegration:
         # Heavy decay to abandonment
         gs.decay_all_goals(100.0)
         assert goal.status == "abandoned"
+
+
+# ===========================================================================
+# Goals named by the decision (ids)
+# ===========================================================================
+
+class TestGoalIds:
+    def test_goals_have_short_ids_that_survive_saving(self):
+        goal = make_goal()
+        assert goal.id.startswith("g-") and len(goal.id) == 8
+        assert Goal.from_dict(goal.to_dict()).id == goal.id
+        assert make_goal().id != goal.id
+
+    def test_an_old_saved_goal_gets_an_id(self):
+        data = make_goal().to_dict()
+        del data["id"]
+        restored = GoalSystem.from_dict({"goals": [data, dict(data)]}, make_mock_llm())
+        ids = [g.id for g in restored.goals]
+        assert all(i.startswith("g-") for i in ids) and len(set(ids)) == 2
+
+    def test_ids_are_shown_only_when_asked(self):
+        gs = GoalSystem(make_mock_llm())
+        goal = make_goal()
+        gs.goals.append(goal)
+        assert f"[{goal.id}]" in gs.format_goals_for_prompt(with_ids=True)
+        assert goal.id not in gs.format_goals_for_prompt()
+
+    def test_a_named_goal_advances_without_a_text_match(self):
+        gs = GoalSystem(make_mock_llm())
+        goal = make_goal(recommended_actions=["have breakfast"])
+        other = make_goal(recommended_actions=["eat food"])
+        gs.goals += [goal, other]
+        exp = make_experience(action_taken="eat food", needs_delta={"hunger": 20.0}, goal_ids=[goal.id])
+        advanced = gs.update_progress(exp)
+        assert advanced == [goal]                   # the text match (other) is not used
+        assert goal.progress == pytest.approx(0.2)
+        assert other.progress == 0.0
+
+    def test_an_empty_id_list_advances_nothing(self):
+        gs = GoalSystem(make_mock_llm())
+        gs.goals.append(make_goal())
+        exp = make_experience(action_taken="eat food", goal_ids=[])
+        assert gs.update_progress(exp) == []
+
+    def test_unknown_or_absent_ids_fall_back_to_the_text(self):
+        gs = GoalSystem(make_mock_llm())
+        goal = make_goal()
+        gs.goals.append(goal)
+        assert gs.update_progress(make_experience(goal_ids=["g-nope00"])) == [goal]
+        assert gs.update_progress(make_experience(goal_ids=None)) == [goal]
+
+    def test_a_named_goal_regresses_on_a_bad_outcome(self):
+        gs = GoalSystem(make_mock_llm())
+        goal = make_goal(progress=0.5)
+        gs.goals.append(goal)
+        gs.update_progress(make_experience(action_taken="x", needs_delta={"hunger": -10.0}, goal_ids=[goal.id]))
+        assert goal.progress == pytest.approx(0.4)
+
+    def test_a_named_goal_without_tracked_needs_follows_overall_satisfaction(self):
+        gs = GoalSystem(make_mock_llm())
+        goal = make_goal(source_needs=["not_a_need"])
+        gs.goals.append(goal)
+        exp = make_experience(action_taken="x", goal_ids=[goal.id],
+                              overall_satisfaction_before=50.0, overall_satisfaction_after=55.0)
+        assert gs.update_progress(exp) == [goal]
+        assert goal.progress == pytest.approx(0.05)
+
+    def test_advancing_raises_confidence_within_bounds(self):
+        goal = make_goal(confidence=0.5)
+        goal.advance(0.1)
+        assert goal.confidence == pytest.approx(0.6)
+        goal.confidence = 0.95
+        goal.advance(0.1)
+        assert goal.confidence == 1.0
+
+    def test_a_pursued_goal_outlives_the_decay_timer(self):
+        pursued, neglected = make_goal(), make_goal()
+        gs = GoalSystem(make_mock_llm())
+        gs.goals += [pursued, neglected]
+        for _ in range(25):        # 25 hours; each hour the pursued goal advances once
+            gs.decay_all_goals(1.0)
+            pursued.advance(0.01)
+        assert pursued.status == "active"
+        assert neglected.status == "abandoned"
+
+
+class TestGoalCompletion:
+    def test_milestone_reads_experiences_that_named_the_goal(self):
+        llm = make_mock_llm(json.dumps({"achieved": True, "explanation": "done"}))
+        gs = GoalSystem(llm)
+        goal = make_goal(progress=0.9, recommended_actions=["have breakfast"])
+        gs.goals.append(goal)
+        gs._last_experiences = [make_experience(action_taken="eat food", goal_ids=[goal.id])]
+        gs.check_milestone(goal)
+        llm.invoke.assert_called_once()
+        assert goal.status == "completed"
+
+    def test_a_goal_at_full_progress_completes_without_related_experiences(self):
+        llm = make_mock_llm()
+        gs = GoalSystem(llm)
+        goal = make_goal(progress=1.0, recommended_actions=["have breakfast"])
+        gs.goals.append(goal)
+        gs._last_experiences = []
+        gs.check_milestone(goal)
+        llm.invoke.assert_not_called()
+        assert goal.status == "completed"
+
+    def test_named_progress_reaches_completion(self):
+        llm = make_mock_llm(json.dumps({"achieved": True, "explanation": "done"}))
+        gs = GoalSystem(llm)
+        goal = make_goal(recommended_actions=["have breakfast"])
+        gs.goals.append(goal)
+        exp = make_experience(action_taken="eat food", needs_delta={"hunger": 90.0}, goal_ids=[goal.id])
+        gs.set_experiences([exp])
+        gs.update_progress(exp)
+        assert goal.status == "completed"

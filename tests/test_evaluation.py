@@ -16,7 +16,7 @@ from langchain.schema import HumanMessage
 from core.environment.location_system import PaloAltoLocationSystem
 from core.evaluation import (
     ACTION_CASES, BeatRecord, ScriptedLLM, UnknownPromptError, average, compute_metrics,
-    format_table, replay, score, score_current,
+    format_table, replay, score, score_current, score_decisions,
 )
 from core.evaluation.action_cases import ACTION_KEYS, LabelledAction
 from core.evaluation.metrics import longest_run
@@ -28,7 +28,7 @@ from core.needs.maslow_needs import MaslowNeedsSystem
 
 # The keyword matcher's measured accuracy on ACTION_CASES: a regression guard.
 KEY_BASELINE = (62, 105)
-DESTINATION_BASELINE = (97, 105)
+DESTINATION_BASELINE = (103, 105)
 
 
 class TestActionCases(unittest.TestCase):
@@ -102,6 +102,25 @@ class TestScorer(unittest.TestCase):
         missed = {miss.text for miss in keys.misses}
         self.assertIn("Read a book at home", missed)   # a known mistake, measured
 
+    def test_the_decision_resolver_uses_the_fields_and_falls_back_to_the_text(self):
+        keys, places = score_current()
+        scores = score_decisions()
+        self.assertEqual(list(scores), ["fields labelled", "fields missing", "fields invalid"])
+        labelled_keys, labelled_places = scores["fields labelled"]
+        self.assertEqual((labelled_keys.correct, labelled_places.correct), (len(ACTION_CASES), len(ACTION_CASES)))
+        for name in ("fields missing", "fields invalid"):
+            fallback_keys, fallback_places = scores[name]
+            self.assertEqual(fallback_keys.correct, keys.correct, name)
+            self.assertEqual(fallback_places.correct, places.correct, name)
+            self.assertEqual([m.text for m in fallback_keys.misses], [m.text for m in keys.misses], name)
+
+    def test_a_decision_variant_is_built_per_case(self):
+        seen = []
+        result = score(lambda d: seen.append(d) or d["action_category"], "key", self.CASES, takes="decision",
+                       decision_of=lambda case: {"chosen_action": case.text, "action_category": case.key})
+        self.assertEqual(result.correct, 3)
+        self.assertEqual(seen[1], {"chosen_action": "Drink tea at Coupa Cafe", "action_category": "drink"})
+
 
 class TestScriptedLLM(unittest.TestCase):
     def test_an_unknown_prompt_fails_loudly_and_is_kept(self):
@@ -136,6 +155,69 @@ class TestScriptedLLM(unittest.TestCase):
         reply = llm.invoke([HumanMessage(content="You are analyzing how a situation affects someone's emotions.")])
         self.assertIsInstance(json.loads(reply.content), dict)
         self.assertEqual(llm.call_counts(), {"emotion": 1})
+
+    def _decide(self, llm, chosen, plan="No active plan.", goals="No goals set yet.",
+                lessons="No lessons learned yet."):
+        from core.cognition.action_decision_chain import DECIDE_PROMPT
+        deliberation = json.dumps({"candidates": [{"action": chosen}]})
+        prompt = DECIDE_PROMPT.format(
+            assessment="{}", deliberation=deliberation, current_plan_step=plan, current_goals=goals,
+            learned_lessons=lessons, action_categories="- eat: a meal", destinations="Coupa Cafe")
+        return json.loads(llm.invoke(prompt).content)
+
+    def _offer(self, llm, *texts):
+        with llm._lock:
+            for text in texts:
+                case = next(c for c in ACTION_CASES if c.text == text)
+                llm._labels[text], llm._destinations[text] = case.key, case.destination
+
+    def test_the_decision_carries_the_labelled_fields(self):
+        llm = ScriptedLLM(seed=0, structure_error_rate=0.0)
+        case = next(c for c in ACTION_CASES if c.destination not in (None,) and c.key == "eat")
+        self._offer(llm, case.text)
+        decision = self._decide(llm, case.text)
+        self.assertEqual((decision["chosen_action"], decision["action_category"], decision["destination"]),
+                         (case.text, "eat", case.destination))
+        self.assertEqual((decision["plan_step"], decision["goal_ids"], decision["lesson_ids"]), (None, [], []))
+        self.assertTrue(0.0 <= decision["confidence"] <= 1.0)
+        unlabelled = next(c for c in ACTION_CASES if c.key is None)
+        self._offer(llm, unlabelled.text)
+        self.assertEqual(self._decide(llm, unlabelled.text)["action_category"], "none")
+
+    def test_plan_goals_and_lessons_are_judged_from_the_prompt(self):
+        from core.evaluation.scripted_llm import NEED_GOALS
+        llm = ScriptedLLM(seed=0, structure_error_rate=0.0)
+        eat = "Have breakfast at Coupa Cafe"
+        other_eat = next(c.text for c in ACTION_CASES if c.key == "eat" and c.text != eat)
+        nap = next(c.text for c in ACTION_CASES if c.key == "sleep")
+        self._offer(llm, eat, other_eat, nap)
+        hunger_goal, sleep_goal = NEED_GOALS["hunger"][0], NEED_GOALS["sleep"][0]
+        goals = (f"- [g-aaaaaa] [short_term] {hunger_goal} (progress: 0%, confidence: 70%) → cook\n"
+                 f"- [g-bbbbbb] [short_term] {sleep_goal} (progress: 0%, confidence: 70%) → sleep")
+        lessons = (f"- [l-aaaaaa] [action_outcome] {other_eat} leaves me better off (confidence: 0.50, "
+                   f"confirmed: 0x) → x\n"
+                   f"- [l-bbbbbb] [action_outcome] {nap} leaves me better off (confidence: 0.50, confirmed: 0x) → y")
+        plan = (f'Current Plan Step (follow this unless urgent needs override):\nGoal: "{hunger_goal}"\n'
+                f'Step 1 of 2: "Cook"\nSuggested action: cook')
+        decision = self._decide(llm, eat, plan, goals, lessons)
+        self.assertEqual(decision["plan_step"], "follow")             # serves the plan's need
+        self.assertEqual(decision["goal_ids"], ["g-aaaaaa"])
+        self.assertEqual(decision["lesson_ids"], ["l-aaaaaa"])
+        self.assertEqual(self._decide(llm, nap, plan, goals, lessons)["plan_step"], "defer")
+
+    def test_the_fields_are_sometimes_spoilt(self):
+        from core.evaluation.scripted_llm import _GARBLED
+        always = ScriptedLLM(seed=0, structure_error_rate=1.0)
+        text = ACTION_CASES[0].text
+        self._offer(always, text)
+        spoilt = Counter()
+        for _ in range(20):
+            decision = self._decide(always, text)
+            bad = [f for f in _GARBLED if f not in decision or decision[f] == _GARBLED[f]]
+            self.assertEqual(len(bad), 1)
+            spoilt["omitted" if bad[0] not in decision else "garbled"] += 1
+        self.assertEqual(set(spoilt), {"omitted", "garbled"})
+        self.assertEqual(ScriptedLLM().structure_error_rate, 0.1)
 
     def test_actions_fit_the_time_of_day(self):
         self.assertFalse(suits_time("Have breakfast at Coupa Cafe", "evening"))
@@ -197,6 +279,15 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(person.last_decay_at, datetime(2026, 11, 16, 9, 0))
         self.assertTrue(any(later < earlier for earlier, later in zip(hunger, hunger[1:]))
                         or min(hunger) < 100)
+
+    def test_crediting_follows_the_decision_fields(self):
+        # The scripted LLM names the labelled key; one decision in ten has a
+        # spoilt field, so the measured agreement stays honest, not perfect by fiat.
+        metrics = compute_metrics(replay(48, seed=0).records).to_dict()
+        self.assertGreaterEqual(metrics["actions"]["crediting_agreement"], 0.95)
+        self.assertGreaterEqual(metrics["actions"]["credited_share"], 0.95)
+        self.assertGreaterEqual(metrics["goals_and_plans"]["goals_advanced"], 5)
+        self.assertGreaterEqual(metrics["goals_and_plans"]["goals_completed"], 1)
 
     def test_metrics_of_a_replay(self):
         metrics = compute_metrics(self.first.records).to_dict()

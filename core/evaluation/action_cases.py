@@ -20,6 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from core.needs.maslow_decision_chain import ACTION_KEYS as EXECUTOR_ACTION_KEYS
+
 HOME = "Jenbina's House"
 COUPA = "Coupa Cafe"
 ZARE = "Zare at Fly Trap"
@@ -33,14 +35,9 @@ HALF_MOON = "Half Moon Bay"
 FILOLI = "Filoli Gardens"
 
 
-# The closed set of keys ``create_maslow_action_executor`` gives an effect to.
-ACTION_KEYS: tuple[str, ...] = (
-    "eat", "drink", "sleep", "rest", "find_shelter", "maintain_health",
-    "find_safety", "establish_routine", "create_order", "seek_protection",
-    "socialize", "make_friends", "seek_love", "join_community", "build_relationships",
-    "work_on_goals", "build_confidence", "seek_recognition", "develop_skills",
-    "learn_new_things", "be_creative", "find_purpose", "explore_meaning", "philosophical_exploration",
-)
+# The closed set of keys ``create_maslow_action_executor`` gives an effect to,
+# read from the executor's own table.
+ACTION_KEYS: tuple[str, ...] = EXECUTOR_ACTION_KEYS
 
 
 @dataclass(frozen=True)

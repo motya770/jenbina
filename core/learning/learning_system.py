@@ -1,6 +1,7 @@
 """Learning system for Jenbina — records experiences, extracts lessons, and applies them."""
 import json
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Any, Optional
 
@@ -13,6 +14,35 @@ from ..fix_llm_json import fix_llm_json
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
+
+PLAN_STEP_ANSWERS = ("follow", "defer")
+
+
+def new_lesson_id() -> str:
+    """A short id a decision can name a lesson by; it survives saving."""
+    return "l-" + uuid.uuid4().hex[:6]
+
+
+def decision_ids(value) -> Optional[List[str]]:
+    """Ids a decision named, as a list of strings; ``None`` when it named none.
+
+    ``None`` means the field was absent or unreadable (the text is matched
+    instead); an empty list is a real answer: nothing named.
+    """
+    if not isinstance(value, (list, tuple)):
+        return None
+    ids = [str(item).strip() for item in value if isinstance(item, (str, int)) and str(item).strip()]
+    if value and not ids:
+        return None
+    return ids
+
+
+def decision_plan_step(value) -> Optional[str]:
+    """``"follow"`` or ``"defer"`` from a decision, else ``None``."""
+    if isinstance(value, str) and value.strip().lower() in PLAN_STEP_ANSWERS:
+        return value.strip().lower()
+    return None
+
 
 @dataclass
 class Experience:
@@ -29,6 +59,11 @@ class Experience:
     overall_satisfaction_before: float = 0.0
     overall_satisfaction_after: float = 0.0
     timestamp: float = field(default_factory=time.time)
+    # What the decision said about itself; ``None`` when it did not say (an
+    # older experience, or a reply without the field).
+    goal_ids: Optional[List[str]] = None
+    plan_step: Optional[str] = None  # "follow" | "defer" | None
+    lesson_ids: Optional[List[str]] = None
 
     def to_dict(self) -> dict:
         return {
@@ -44,6 +79,9 @@ class Experience:
             "overall_satisfaction_before": self.overall_satisfaction_before,
             "overall_satisfaction_after": self.overall_satisfaction_after,
             "timestamp": self.timestamp,
+            "goal_ids": self.goal_ids,
+            "plan_step": self.plan_step,
+            "lesson_ids": self.lesson_ids,
         }
 
     @classmethod
@@ -62,6 +100,8 @@ class Lesson:
     times_confirmed: int = 0
     times_contradicted: int = 0
     last_confirmed: float = field(default_factory=time.time)
+    # A lesson saved before ids existed gets one when it is loaded.
+    id: str = field(default_factory=new_lesson_id)
 
     def reinforce(self):
         self.times_confirmed += 1
@@ -80,6 +120,7 @@ class Lesson:
 
     def to_dict(self) -> dict:
         return {
+            "id": self.id,
             "description": self.description,
             "category": self.category,
             "condition": self.condition,
@@ -153,6 +194,9 @@ class LearningSystem:
         world_context: Optional[Dict[str, str]] = None,
         overall_satisfaction_before: float = 0.0,
         overall_satisfaction_after: float = 0.0,
+        goal_ids: Optional[List[str]] = None,
+        plan_step: Optional[str] = None,
+        lesson_ids: Optional[List[str]] = None,
     ) -> Experience:
         needs_delta = {k: needs_after.get(k, 0) - needs_before.get(k, 0) for k in needs_before}
         emotions_delta = {k: emotions_after.get(k, 0) - emotions_before.get(k, 0) for k in emotions_before}
@@ -169,6 +213,9 @@ class LearningSystem:
             world_context=world_context or {},
             overall_satisfaction_before=overall_satisfaction_before,
             overall_satisfaction_after=overall_satisfaction_after,
+            goal_ids=decision_ids(goal_ids),
+            plan_step=decision_plan_step(plan_step),
+            lesson_ids=decision_ids(lesson_ids),
         )
 
         self.experiences.append(exp)
@@ -242,6 +289,7 @@ class LearningSystem:
                     condition=item.get("condition", ""),
                     recommended_action=item.get("recommended_action", ""),
                 )
+                self._ensure_unique_id(lesson)
                 self.lessons.append(lesson)
         except Exception:
             # Don't crash the simulation if extraction fails
@@ -249,18 +297,37 @@ class LearningSystem:
 
     # -- reinforce / contradict ---------------------------------------------
 
+    def _ensure_unique_id(self, lesson: Lesson):
+        taken = {l.id for l in self.lessons if l is not lesson}
+        while lesson.id in taken:
+            lesson.id = new_lesson_id()
+
     def reinforce_or_contradict_lessons(self, experience: Experience):
-        """Check each active lesson against a new experience."""
+        """Check each active lesson against a new experience.
+
+        The lessons the decision named (``experience.lesson_ids``) are the
+        ones it applied, so the outcome confirms or weakens them. Without
+        usable ids (absent, or naming no lesson there is), a lesson is
+        concerned when its recommended action and the action's text contain
+        each other.
+        """
         sat_delta = experience.overall_satisfaction_after - experience.overall_satisfaction_before
         action_lower = experience.action_taken.lower()
+        ids = getattr(experience, "lesson_ids", None)
+        named = set(ids) if ids is not None else None
+        if named and not named & {l.id for l in self.lessons}:
+            named = None
 
         for lesson in self.lessons:
             if not lesson.is_active():
                 continue
 
-            rec_lower = lesson.recommended_action.lower()
-            # Check if this experience is related to the lesson's recommended action
-            if rec_lower and (rec_lower in action_lower or action_lower in rec_lower):
+            if named is not None:
+                applied = lesson.id in named
+            else:
+                rec_lower = lesson.recommended_action.lower()
+                applied = bool(rec_lower) and (rec_lower in action_lower or action_lower in rec_lower)
+            if applied:
                 if sat_delta >= 0:
                     lesson.reinforce()
                 else:
@@ -273,7 +340,10 @@ class LearningSystem:
         needs: Optional[Dict[str, float]] = None,
         emotions: Optional[Dict[str, float]] = None,
         world_context: Optional[Dict[str, str]] = None,
+        with_ids: bool = False,
     ) -> str:
+        """The most confident active lessons, one per line; ``with_ids`` puts
+        each lesson's id first so a decision can name the ones it applies."""
         active = [l for l in self.lessons if l.is_active()]
         if not active:
             return "No lessons learned yet."
@@ -284,7 +354,7 @@ class LearningSystem:
         lines = []
         for l in active[:10]:
             lines.append(
-                f"- [{l.category}] {l.description} "
+                f"- {'[' + l.id + '] ' if with_ids else ''}[{l.category}] {l.description} "
                 f"(confidence: {l.confidence:.2f}, confirmed: {l.times_confirmed}x) "
                 f"→ {l.recommended_action}"
             )
@@ -324,5 +394,7 @@ class LearningSystem:
         system = cls(llm)
         system.experiences = [Experience.from_dict(e) for e in data.get("experiences", [])]
         system.lessons = [Lesson.from_dict(l) for l in data.get("lessons", [])]
+        for lesson in system.lessons:
+            system._ensure_unique_id(lesson)
         system._experience_count_since_extraction = data.get("experience_count_since_extraction", 0)
         return system

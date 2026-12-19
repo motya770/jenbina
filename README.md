@@ -143,7 +143,7 @@ Three databases working together to mirror how human memory works:
 ### Cognition Layer
 - **Meta-Cognition** — Self-reflection, cognitive bias detection, strategy optimization
 - **Inner Monologue** — Stream-of-consciousness thinking before decisions
-- **Action Decision Chain** — Selects actions based on need priority and world state
+- **Action Decision Chain** — Selects actions based on need priority and world state. Next to the sentence shown on the timeline, the decision names what it means: the need it serves (one of the fixed action keys), where it takes her, whether it follows her current plan step, which goals it advances and which lessons it applies, and how confident she is. Needs, her place, goals, plans and lessons follow those answers; the sentence is only read by keyword when an answer is missing or invalid.
 - **Asimov Safety Check** — Validates actions against ethical guardrails
 - **Curiosity System** — Drives exploration and learning behavior
 - **Goals, Planning and Working Memory** — Short-, mid- and long-term goals, plans toward them, and a short-term context for the current moment
@@ -151,7 +151,7 @@ Three databases working together to mirror how human memory works:
 ### Her World
 Jenbina lives in one of two worlds, chosen with `JENBINA_WORLD`.
 
-**Palo Alto (default)** — a world described to her, based on Palo Alto, CA:
+**Palo Alto (default)** — a world described to her, based on Palo Alto, CA (needs and moves follow what her decision says it means):
 - Real location data (parks, cafes, libraries, venues)
 - Weather simulation and day/night cycles
 - Dynamic event generation

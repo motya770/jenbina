@@ -1,10 +1,12 @@
 import json
 from langchain.prompts import PromptTemplate
 from langchain.llms.base import BaseLLM
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Sequence
 from ..person.person import Person
 from ..fix_llm_json import fix_llm_json
 from ..environment.world_state import WorldState
+from ..environment.location_system import known_location_names
+from ..needs.maslow_decision_chain import format_action_categories
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +106,10 @@ For each, respond in JSON with:
 # Step 3 – DECIDE: make the final choice with explicit tradeoff reasoning
 # ---------------------------------------------------------------------------
 DECIDE_PROMPT = PromptTemplate(
-    input_variables=["assessment", "deliberation"],
+    input_variables=[
+        "assessment", "deliberation", "current_plan_step", "current_goals",
+        "learned_lessons", "action_categories", "destinations",
+    ],
     template="""You are the internal reasoning system of a simulated person.
 You have already assessed the situation and deliberated on candidate actions.
 Now make your final decision.
@@ -117,13 +122,32 @@ Candidate Evaluation:
 
 Choose the single best action. Explain the tradeoffs you considered.
 
+Current plan step:
+{current_plan_step}
+
+Active goals ([id] first):
+{current_goals}
+
+Lessons ([id] first):
+{learned_lessons}
+
+Action categories (the need an action mainly serves):
+{action_categories}
+
+Places: {destinations}
+
 Respond in JSON with:
 - chosen_action: the selected action (must be one of the candidates)
 - reasoning: brief explanation of why this action was chosen, referencing the assessment and tradeoffs
 - world_state_influence: how the world state specifically influenced this decision
 - emotional_influence: how the person's emotions influenced this decision
 - lessons_applied: which lessons from past experience influenced this decision (if any)
-- goals_advanced: which goals this action aims to advance (if any)
+- action_category: exactly one category name from the list above, or "none" if the action serves no need
+- destination: exactly one name from Places if the action takes me there, or null if I stay where I am
+- plan_step: "follow" if the action carries out the current plan step, "defer" if I am setting it aside, null if there is no plan step
+- goal_ids: ids of the active goals this action moves forward ([] if none)
+- lesson_ids: ids of the lessons I am applying ([] if none)
+- confidence: 0.0 to 1.0, how sure I am that this is the right choice
 """,
 )
 
@@ -139,6 +163,15 @@ def _bounded_reflection(text: Optional[str]) -> str:
     if len(text) > SELF_REFLECTION_LIMIT:
         text = text[: SELF_REFLECTION_LIMIT - 1].rstrip() + "…"
     return text
+
+
+def format_destinations(destinations: Optional[Sequence[str]] = None) -> str:
+    """The places a decision may name as its destination; the described
+    world's places when none are given."""
+    names = known_location_names() if destinations is None else tuple(destinations)
+    if not names:
+        return "none here (destination is always null)"
+    return "; ".join(names)
 
 
 def _invoke_and_parse(llm: BaseLLM, prompt_text: str) -> Dict[str, Any]:
@@ -160,7 +193,13 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
         3. DECIDE  – pick final action with explicit tradeoff reasoning
 
     The returned dict contains the usual decision fields plus a
-    ``reasoning_trace`` list with the structured output of each step.
+    ``reasoning_trace`` list with the structured output of each step. Next
+    to the sentence (``chosen_action``) the decide step is asked for
+    structure the beat acts on: ``action_category`` (an executor action key
+    or "none"), ``destination`` (one of ``destinations``, by default the
+    described world's places, or null), ``plan_step`` ("follow", "defer" or
+    null), ``goal_ids``, ``lesson_ids`` and ``confidence``. Any of them may
+    be missing or wrong; the beat checks them and falls back to the text.
     """
 
     def process_action_decision(
@@ -170,6 +209,7 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
         world_state: Optional[WorldState] = None,
         recent_actions: Optional[List[str]] = None,
         self_reflection: Optional[str] = None,
+        destinations: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         # ==============================================================
         # Gather context (unchanged from original)
@@ -221,12 +261,12 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
             needs_dict = {name: need.satisfaction for name, need in maslow_needs.needs.items()}
             emotions_dict = emotion_summary.get("emotions", {})
             learned_lessons = person.learning_system.format_lessons_for_prompt(
-                needs=needs_dict, emotions=emotions_dict
+                needs=needs_dict, emotions=emotions_dict, with_ids=True,
             )
 
         current_goals = "No goals set yet."
         if person.goal_system is not None:
-            current_goals = person.goal_system.format_goals_for_prompt()
+            current_goals = person.goal_system.format_goals_for_prompt(with_ids=True)
 
         current_plan_step = "No active plan."
         if person.planning_system is not None:
@@ -298,6 +338,11 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
             DECIDE_PROMPT.format(
                 assessment=assessment_str,
                 deliberation=deliberation_str,
+                current_plan_step=current_plan_step,
+                current_goals=current_goals,
+                learned_lessons=learned_lessons,
+                action_categories=format_action_categories(),
+                destinations=format_destinations(destinations),
             ),
         )
         chosen = decision.get("chosen_action", "unknown")
