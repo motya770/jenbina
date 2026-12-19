@@ -51,7 +51,8 @@ def fix_llm_json(broken_json: str, llm_json_mode: BaseLLM) -> Dict[str, Any]:
             # If still invalid, try with strict structure
             strict_fix_prompt = PromptTemplate(
                 input_variables=["broken_json"],
-                template="Convert this content to valid JSON with this structure: {\"key1\": \"value1\", \"key2\": \"value2\"}\n\nContent: {broken_json}"
+                # The example object is escaped ({{ }}) so it is not read as a variable.
+                template="Convert this content to valid JSON with this structure: {{\"key1\": \"value1\", \"key2\": \"value2\"}}\n\nContent: {broken_json}"
             )
             
             try:
