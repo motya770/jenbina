@@ -309,6 +309,38 @@ class TestObserve(ProviderCase):
         self.assertNotIn(label, self.world.observe(self.person, self.memory, awake).labels)
 
 
+class TestRealStakesInMinecraft(ProviderCase):
+    """Her body owns hunger there: its clock follows the food bar and nothing is counted twice."""
+
+    def test_deprivation_follows_the_food_bar_and_costs_health_once(self):
+        from core.needs.maslow_needs import DEPRIVATION_GRACE_HOURS, _drain_between
+        needs = self.person.maslow_needs
+        self.person.suspend_until(NOON)
+        self.world.sync_body(self.person, observation(food=2), NOON)
+        hours = DEPRIVATION_GRACE_HOURS + 3
+        with patch("core.needs.maslow_needs.random.uniform", return_value=1.0):
+            for quarter in range(1, int(hours * 4) + 1):
+                self.person.update_all_needs(now=NOON + timedelta(minutes=15 * quarter),
+                                             skip_needs=self.world.skip_needs)
+        self.assertEqual(needs.get_need_satisfaction("hunger"), 10.0)     # the body's value, untouched
+        self.assertAlmostEqual(needs.deprivation_hours["hunger"], hours)
+        self.assertAlmostEqual(needs.health_debt, _drain_between(0, 3))   # one need, counted once
+        self.assertAlmostEqual(needs.get_need_satisfaction("health"), 100 - 2 * hours - needs.health_debt)
+
+        # Once the body has eaten, the clock stops and her health starts to come back.
+        later = NOON + timedelta(hours=hours)
+        self.world.sync_body(self.person, observation(food=20), later)
+        with patch("core.needs.maslow_needs.random.uniform", return_value=1.0):
+            self.person.update_all_needs(now=later + timedelta(hours=1), skip_needs=self.world.skip_needs)
+        self.assertNotIn("hunger", needs.deprivation_hours)
+        self.assertEqual(needs.get_need_satisfaction("hunger"), 100.0)
+
+    def test_her_health_need_is_not_read_from_the_game(self):
+        # Only hunger is synced from the body; her health need stays hers, so the
+        # deprivation cost to it is not a second copy of the game's own damage.
+        self.assertEqual(MinecraftWorld.skip_needs, ("hunger",))
+
+
 class TestPerform(ProviderCase):
     def setUp(self):
         super().setUp()
@@ -632,6 +664,13 @@ class TestRunnerInMinecraft(unittest.TestCase):
     def test_hunger_is_the_bodys_and_is_not_decayed_by_the_clock(self):
         self.run_beat()
         self.assertEqual(self.person.maslow_needs.get_need_satisfaction("hunger"), 80.0)
+
+    def test_a_starving_body_is_tracked_by_its_food_bar_not_by_the_clock(self):
+        self.bridge.observation = observation(food=2, nearby={"logs": 4})
+        self.run_beat()
+        needs = self.person.maslow_needs
+        self.assertEqual(needs.get_need_satisfaction("hunger"), 10.0)
+        self.assertIn("hunger", needs.deprivation_hours)
 
     def test_a_credited_action_cannot_feed_her(self):
         # The "drink" effect carries a little hunger; her body's food bar must win.
