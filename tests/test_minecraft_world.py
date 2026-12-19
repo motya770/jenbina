@@ -610,11 +610,31 @@ class TestRunnerInMinecraft(unittest.TestCase):
         self.assertEqual(result["world_outcome"]["ok"], False)
 
     def test_keywords_in_her_words_earn_nothing_in_a_real_world(self):
+        from core.simulation_runner import BeatFailed
         self.decide.return_value = {"chosen_action": "Eat a big dinner and sleep", "reasoning": "hungry"}
-        result = self.run_beat()
-        self.assertIsNone(result["matched_action"])
-        self.assertEqual(result["action_decision"]["outcome"], UNCLEAR_CHOICE)
+        esteem_before = self.person.maslow_needs.get_need_satisfaction("self_esteem")
+        # Nothing the world offers matches: a failed beat, not an action.
+        with self.assertRaises(BeatFailed):
+            self.run_beat()
         self.assertNotIn(("act", "eat", {}), self.bridge.calls)
+        self.assertEqual([e for e in self.context["event_log"].recent() if e.kind == "action"], [])
+        self.assertEqual(self.person.learning_system.experiences, [])
+        self.assertEqual(self.person.maslow_needs.get_need_satisfaction("self_esteem"), esteem_before)
+        # She remembers she tried, honestly.
+        self.assertIn(UNCLEAR_CHOICE, self.person.working_memory.format_for_prompt())
+
+    def test_a_held_back_action_is_never_performed_in_the_world(self):
+        self.stack.enter_context(patch.object(
+            self.runner, "create_asimov_check_system",
+            return_value=lambda situation: {"compliant": False, "explanation": "It could hurt someone."}))
+        result = self.run_beat()
+        self.assertTrue(result["held_back"])
+        self.assertIsNone(result["matched_action"])
+        self.assertIsNone(result["world_outcome"])
+        self.assertEqual(self.bridge.calls, ["start", "end"])      # she looked, and did not act
+        event = self.action_event()
+        self.assertTrue(event.title.startswith("Jenbina held back from "))
+        self.assertEqual(self.context["jenbina_location"], "Jenbina's House")
 
     def test_hunger_is_the_bodys_and_is_not_decayed_by_the_clock(self):
         self.run_beat()
@@ -708,10 +728,9 @@ class TestRunnerInMinecraft(unittest.TestCase):
 
     def test_an_unreachable_world_stops_the_beat_before_any_llm_call(self):
         self.bridge.fail_start = True
-        needs_chain = self.stack.enter_context(patch.object(self.runner, "create_basic_needs_chain"))
         with self.assertRaises(WorldUnavailable):
             self.run_beat()
-        needs_chain.assert_not_called()
+        self.world_chain.assert_not_called()
         self.decide.assert_not_called()
         self.assertEqual(self.context["event_log"].recent(), [])
 

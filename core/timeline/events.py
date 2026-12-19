@@ -97,12 +97,15 @@ def make_thought(mode: str, text: str) -> TimelineEvent:
 
 def make_action(action: str, reasoning: str, lessons, satisfaction_before: float,
                 satisfaction_after: float, location: str, time_of_day: str,
-                weather: str, temperature: float, outcome: str = "") -> TimelineEvent:
+                weather: str, temperature: float, outcome: str = "",
+                held_back: bool = False) -> TimelineEvent:
     if isinstance(lessons, str):
         lessons_list = [lessons] if lessons.strip() else []
     else:
         lessons_list = [str(item) for item in (lessons or [])]
-    title = "Jenbina decided to " + shorten(str(action or "").lower(), ACTION_TITLE_LIMIT)
+    # An action she chose and then did not take (it failed her safety check).
+    lead = "Jenbina held back from " if held_back else "Jenbina decided to "
+    title = lead + shorten(str(action or "").lower(), ACTION_TITLE_LIMIT)
     detail = {
         "action": action,
         "reasoning": reasoning or "",
@@ -115,8 +118,10 @@ def make_action(action: str, reasoning: str, lessons, satisfaction_before: float
         "temperature": temperature,
     }
     if outcome:
-        # Only a real world reports what actually happened.
+        # A real world reports what actually happened; holding back says why.
         detail["outcome"] = str(outcome)
+    if held_back:
+        detail["held_back"] = True
     return TimelineEvent(ACTION, title, detail)
 
 

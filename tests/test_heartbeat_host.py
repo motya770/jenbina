@@ -318,6 +318,39 @@ class TestBeats(HostCase):
             "action_decision": {"chosen_action": "Read a book"}, "state_response": {"mood": "content"},
         })
 
+    def test_her_note_about_her_own_thinking_survives_a_restart(self):
+        from core.cognition.meta_cognition import MetaCognitiveSystem
+        self.host.stop()
+        first = self.make_host(meta_cognitive_system=MetaCognitiveSystem(MagicMock()))
+        self.assertTrue(first.start(threads=False))
+        self.assertEqual(first.meta_cognitive_system.last_reflection, "")   # old saves have none
+
+        def reflecting(**kwargs):
+            kwargs["meta_cognitive_system"].restore_reflection("I rushed; slow down next time.")
+            return self.iteration(**kwargs)
+
+        first.iteration_fn = reflecting
+        first.tick()
+        self.assertEqual(first.situation.reflection, "I rushed; slow down next time.")
+        first.stop()
+        again = self.make_host(meta_cognitive_system=MetaCognitiveSystem(MagicMock()))
+        self.assertTrue(again.start(threads=False))
+        self.assertEqual(again.meta_cognitive_system.last_reflection, "I rushed; slow down next time.")
+        self.assertEqual(again.meta_cognitive_system.format_reflection_for_prompt(),
+                         "I rushed; slow down next time.")
+
+    def test_a_beat_with_no_usable_decision_counts_as_a_failure(self):
+        from core.simulation_runner import BeatFailed
+
+        def undecided(**kwargs):
+            raise BeatFailed("Her decision had no usable chosen action.")
+
+        self.host.iteration_fn = undecided
+        self.host.tick()
+        self.assertEqual(self.host.situation.consecutive_failures, 1)
+        self.assertEqual(self.host.situation.history, [])
+        self.assertEqual(self.host.situation.beat_index, 0)
+
     def test_no_second_beat_before_the_interval(self):
         self.host.tick()
         self.advance(minutes=14)

@@ -43,7 +43,8 @@ def record_move(log: EventLog, old_location: str, new_location: Optional[str]) -
 
 def record_action(log: EventLog, action_response: dict, satisfaction_before: float,
                   satisfaction_after: float, world_summary: dict) -> TimelineEvent:
-    """The chosen action with its reasoning, lessons and world context."""
+    """The chosen action with its reasoning, lessons and world context, or
+    the action she held back from when the response says ``held_back``."""
     response = action_response if isinstance(action_response, dict) else {"chosen_action": str(action_response)}
     summary = world_summary or {}
     location = (summary.get("location") or {}).get("name", "")
@@ -61,6 +62,7 @@ def record_action(log: EventLog, action_response: dict, satisfaction_before: flo
         weather,
         temperature,
         outcome=str(response.get("outcome", "") or ""),
+        held_back=bool(response.get("held_back")),
     ))
 
 

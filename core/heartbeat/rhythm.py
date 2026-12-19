@@ -82,6 +82,8 @@ class Situation:
     last_responses: dict = field(default_factory=dict)
     # What a real world needs remembered between beats, keyed by world name.
     world: dict = field(default_factory=dict)
+    # Her latest note about her own thinking, read by her next decision.
+    reflection: str = ""
 
     @classmethod
     def fresh(cls, now: datetime) -> Situation:
@@ -124,6 +126,8 @@ class Situation:
             situation.last_responses = data["last_responses"]
         if isinstance(data.get("world"), dict):
             situation.world = data["world"]
+        if isinstance(data.get("reflection"), str):
+            situation.reflection = data["reflection"]
         return situation
 
 

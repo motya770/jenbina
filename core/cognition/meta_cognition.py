@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 import json
+import re
 from langchain.prompts import PromptTemplate
 # Remove LLMChain import since we use invoke directly
 from langchain.llms.base import BaseLLM
@@ -27,11 +28,39 @@ class MetaCognitiveInsight:
     suggested_improvement: str
     created_at: datetime = field(default_factory=datetime.now)
 
+def _parse_json_object(text: str) -> Dict[str, Any]:
+    """The JSON object in an LLM reply, also when it is wrapped in other text."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        json_match = re.search(r'\{.*\}', text, re.DOTALL)
+        if json_match:
+            return json.loads(json_match.group())
+        raise ValueError("Could not parse JSON from response")
+
+
+def _shorten(text: str, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 1]
+    cut = head.rfind(" ")
+    return (head[:cut] if cut > 0 else head).rstrip() + "…"
+
+
 class MetaCognitiveSystem:
+    # Pattern analysis reads the last 10 processes and strategies the last 5
+    # insights: twice that is kept, and nothing older.
+    MAX_HISTORY = 20
+    # What her next decision is told about her own thinking: one short note.
+    REFLECTION_LIMIT = 240
+
     def __init__(self, llm: BaseLLM):
         self.llm = llm
         self.cognitive_history: List[CognitiveProcess] = []
         self.insights: List[MetaCognitiveInsight] = []
+        # The latest note to herself about how she thought, for the next decision.
+        self.last_reflection: str = ""
         self.cognitive_biases: Dict[str, float] = {
             "confirmation_bias": 0.0,
             "anchoring_bias": 0.0,
@@ -54,7 +83,124 @@ class MetaCognitiveSystem:
         )
         
         self.cognitive_history.append(process)
+        del self.cognitive_history[:-self.MAX_HISTORY]
         return process
+
+    def restore_reflection(self, text: Any) -> None:
+        """Take back the note a saved state kept; anything but text is ignored."""
+        if isinstance(text, str):
+            self.last_reflection = _shorten(text, self.REFLECTION_LIMIT)
+
+    def format_reflection_for_prompt(self) -> str:
+        return self.last_reflection or "Nothing noted yet."
+
+    def _record_reflection(self, reflection_data: Dict[str, Any]) -> MetaCognitiveInsight:
+        """Keep an insight, count the biases it names and update her note to herself."""
+        insight = MetaCognitiveInsight(
+            insight_type=reflection_data["insight_type"],
+            description=reflection_data["description"],
+            confidence=reflection_data["confidence"],
+            suggested_improvement=reflection_data["suggested_improvement"]
+        )
+        self.insights.append(insight)
+        del self.insights[:-self.MAX_HISTORY]
+
+        if "bias_detected" in reflection_data:
+            bias_detected = reflection_data["bias_detected"]
+            # Handle both single string and list of biases
+            if isinstance(bias_detected, list):
+                for bias_type in bias_detected:
+                    if isinstance(bias_type, str) and bias_type in self.cognitive_biases:
+                        self.cognitive_biases[bias_type] += 0.1
+            elif isinstance(bias_detected, str) and bias_detected in self.cognitive_biases:
+                self.cognitive_biases[bias_detected] += 0.1
+
+        note = reflection_data.get("note_to_self") or insight.suggested_improvement
+        if isinstance(note, str) and note.strip():
+            self.last_reflection = _shorten(note, self.REFLECTION_LIMIT)
+        return insight
+
+    def reflect_and_suggest(self, process: CognitiveProcess,
+                            current_situation: Dict[str, Any]) -> tuple[Optional[MetaCognitiveInsight], Dict[str, Any]]:
+        """Reflect on a process and suggest strategies in one LLM call.
+
+        Returns the insight (``None`` when the reply was unusable) and the
+        strategies dict (with an ``error`` key when it failed), like
+        ``reflect_on_process`` and ``suggest_thinking_strategy`` together.
+        """
+        prompt = PromptTemplate(
+            input_variables=["process_type", "input_data", "output_data", "reasoning_chain",
+                             "confidence", "current_situation", "cognitive_biases", "insights"],
+            template="""Analyze this cognitive process, identify potential issues or improvements, and suggest thinking strategies for the next one.
+
+Process Type: {process_type}
+Input Data: {input_data}
+Output Data: {output_data}
+Reasoning Chain: {reasoning_chain}
+Confidence: {confidence}
+
+Current Situation: {current_situation}
+Known Cognitive Biases: {cognitive_biases}
+Recent Insights: {insights}
+
+Think through this step by step:
+1. Was the reasoning logical and complete?
+2. Were there any cognitive biases present?
+3. Was the confidence level appropriate?
+4. What strategies would make the next decision better?
+
+Respond in JSON format:
+{{
+    "insight_type": "bias_detected|strategy_improvement|error_pattern|good_reasoning",
+    "description": "detailed analysis of the cognitive process",
+    "confidence": 0.8,
+    "suggested_improvement": "specific suggestion for improvement",
+    "bias_detected": "type of bias if any",
+    "reasoning_quality": "excellent|good|fair|poor",
+    "strategies": ["strategy1", "strategy2"],
+    "bias_mitigation": "how to avoid biases",
+    "reasoning_approach": "suggested reasoning method",
+    "confidence_calibration": "how to assess confidence",
+    "note_to_self": "one short first-person sentence on what to do differently next time"
+}}"""
+        )
+        output_data = process.output_data
+        if isinstance(output_data, dict):
+            # The trace is already the reasoning chain below.
+            output_data = {k: v for k, v in output_data.items() if k != "reasoning_trace"}
+        insights_text = "\n".join(
+            f"- {insight.insight_type}: {insight.description}" for insight in self.insights[-5:]
+        )
+        try:
+            response = self.llm.invoke(prompt.format(
+                process_type=process.process_type,
+                input_data=json.dumps(process.input_data, default=str),
+                output_data=json.dumps(output_data, default=str),
+                reasoning_chain="\n".join(str(item) for item in process.reasoning_chain),
+                confidence=process.confidence,
+                current_situation=json.dumps(current_situation, default=str),
+                cognitive_biases=json.dumps(self.cognitive_biases),
+                insights=insights_text,
+            ))
+            result = response.content if hasattr(response, 'content') else str(response)
+            data = _parse_json_object(result)
+            if not isinstance(data, dict):
+                raise ValueError("Reflection is not a JSON object")
+        except Exception as e:
+            print(f"Error in meta-cognitive reflection: {e}")
+            return None, {"error": f"Reflection failed: {e}"}
+
+        try:
+            insight = self._record_reflection(data)
+        except Exception as e:
+            print(f"Error in meta-cognitive reflection: {e}")
+            insight = None
+        strategies = {
+            key: data[key]
+            for key in ("strategies", "bias_mitigation", "reasoning_approach", "confidence_calibration")
+            if key in data
+        }
+        return insight, strategies
     
     def reflect_on_process(self, process: CognitiveProcess) -> MetaCognitiveInsight:
         """Reflect on the quality of a cognitive process"""
@@ -119,40 +265,8 @@ Respond in JSON format:
             )
             result = response.content if hasattr(response, 'content') else str(response)
             
-            # Try to parse JSON, handle potential issues
-            try:
-                reflection_data = json.loads(result)
-            except json.JSONDecodeError:
-                # Try to extract JSON from response if it contains extra text
-                import re
-                json_match = re.search(r'\{.*\}', result, re.DOTALL)
-                if json_match:
-                    reflection_data = json.loads(json_match.group())
-                else:
-                    raise ValueError("Could not parse JSON from response")
-            
-            insight = MetaCognitiveInsight(
-                insight_type=reflection_data["insight_type"],
-                description=reflection_data["description"],
-                confidence=reflection_data["confidence"],
-                suggested_improvement=reflection_data["suggested_improvement"]
-            )
-            
-            self.insights.append(insight)
-            
-            # Update bias tracking
-            if "bias_detected" in reflection_data:
-                bias_detected = reflection_data["bias_detected"]
-                
-                # Handle both single string and list of biases
-                if isinstance(bias_detected, list):
-                    for bias_type in bias_detected:
-                        if isinstance(bias_type, str) and bias_type in self.cognitive_biases:
-                            self.cognitive_biases[bias_type] += 0.1
-                elif isinstance(bias_detected, str) and bias_detected in self.cognitive_biases:
-                    self.cognitive_biases[bias_detected] += 0.1
-            
-            return insight
+            reflection_data = _parse_json_object(result)
+            return self._record_reflection(reflection_data)
             
         except Exception as e:
             print(f"Error in meta-cognitive reflection: {e}")
