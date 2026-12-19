@@ -173,8 +173,12 @@ def next_beat_at(s: Situation, now: datetime, cfg: RhythmConfig) -> datetime | N
     return due
 
 
-def decide(s: Situation, now: datetime, cfg: RhythmConfig) -> Step:
-    """Choose one action without mutating the situation or consulting the clock."""
+def decide(s: Situation, now: datetime, cfg: RhythmConfig, collapsed: bool = False) -> Step:
+    """Choose one action without mutating the situation or consulting the clock.
+
+    ``collapsed`` says her body has run out of sleep for too long (see
+    ``MaslowNeedsSystem.collapsed``): awake, she falls asleep whatever the hour.
+    """
     if s.phase == ASLEEP:
         slept = _elapsed(now, s.phase_since)
         if slept >= cfg.max_sleep:
@@ -187,6 +191,9 @@ def decide(s: Situation, now: datetime, cfg: RhythmConfig) -> Step:
 
     if s.last_chat_at is not None and _elapsed(now, s.last_chat_at) < cfg.attention_window:
         return Step(WAIT, "attention")
+    if cfg.sleep_enabled and collapsed:
+        # Like the twenty-hour limit, it waits for a conversation to end.
+        return Step(FALL_ASLEEP, "collapsed")
     if cfg.sleep_enabled and _elapsed(now, s.awake_since) >= cfg.max_awake:
         return Step(FALL_ASLEEP, "exhausted")
     if beats_today(s, now) >= cfg.max_beats_per_day:

@@ -20,7 +20,8 @@ MOVE = "move"
 SLEEP = "sleep"
 WAKE = "wake"
 GAP = "gap"
-KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP)
+BODY = "body"
+KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP, BODY)
 
 ACTION_TITLE_LIMIT = 90
 MOOD_MIN_DELTA = 1.0
@@ -164,7 +165,8 @@ def make_move(src: str, dst: str) -> TimelineEvent:
 
 
 def make_sleep(reason: str) -> TimelineEvent:
-    return TimelineEvent(SLEEP, "Fell asleep", {"reason": reason})
+    title = "Collapsed from exhaustion" if reason == "collapsed" else "Fell asleep"
+    return TimelineEvent(SLEEP, title, {"reason": reason})
 
 
 def make_wake(slept: timedelta, reason: str) -> TimelineEvent:
@@ -172,6 +174,26 @@ def make_wake(slept: timedelta, reason: str) -> TimelineEvent:
     return TimelineEvent(WAKE, f"{prefix} {format_duration(slept)}", {
         "reason": reason, "seconds": slept.total_seconds(),
     })
+
+
+# What her body's conditions read like when they begin and when they end.
+_BODY_TITLES = {
+    ("deprived", True): "Going without {needs} began to cost her health",
+    ("deprived", False): "Her body is no longer going without; her health can recover",
+    ("weak", True): "Became weak: her health is failing",
+    ("weak", False): "Recovered her strength",
+}
+
+
+def make_body(condition: str, started: bool, needs=(), health: float | None = None) -> TimelineEvent:
+    """A consequence of unmet needs beginning (``started``) or ending."""
+    words = [str(name).replace("_", " ") for name in needs] or ["what she needs"]
+    listed = words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+    template = _BODY_TITLES.get((condition, started), "Her body changed")
+    detail = {"condition": condition, "started": started, "needs": list(needs)}
+    if health is not None:
+        detail["health"] = round(float(health), 1)
+    return TimelineEvent(BODY, template.format(needs=listed), detail)
 
 
 def make_gap(gone: timedelta) -> TimelineEvent:
