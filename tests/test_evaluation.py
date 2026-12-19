@@ -29,6 +29,9 @@ from core.needs.maslow_needs import MaslowNeedsSystem
 # The keyword matcher's measured accuracy on ACTION_CASES: a regression guard.
 KEY_BASELINE = (62, 105)
 DESTINATION_BASELINE = (103, 105)
+# How she carried out her plans in one simulated day (96 steps, seed 0) when
+# plan steps became commitments judged by what happened: a regression guard.
+PLAN_BASELINE = {"plans_finished": 10, "completion_rate": 0.769, "follow_rate": 0.636}
 
 
 class TestActionCases(unittest.TestCase):
@@ -221,6 +224,52 @@ class TestScriptedLLM(unittest.TestCase):
         self.assertEqual(set(spoilt), {"omitted", "garbled"})
         self.assertEqual(ScriptedLLM().structure_error_rate, 0.1)
 
+    STEP = ('Current Plan Step (my commitment):\nGoal: "Stay hydrated through the day"\n'
+            'Step 1 of 2: "Drink"\nSuggested action: drink\nStep category: drink\n')
+
+    def test_a_structured_step_is_followed_by_its_key_or_set_aside_with_a_reason(self):
+        llm = ScriptedLLM(seed=0, structure_error_rate=0.0)
+        water = next(c.text for c in ACTION_CASES if c.key == "drink")
+        bread = next(c.text for c in ACTION_CASES if c.key == "eat")
+        paint = next(c.text for c in ACTION_CASES if c.key == "be_creative")
+        self._offer(llm, water, bread, paint)
+        calm = self.STEP + "No need is urgent: carrying out this step is what I do now."
+        followed = self._decide(llm, water, calm)
+        self.assertEqual((followed["plan_step"], followed["plan_defer_reason"]), ("follow", None))
+        with llm._lock:
+            llm._scene = [water, paint]
+        self.assertEqual(self._decide(llm, paint, calm)["plan_defer_reason"], "not_possible")
+        urgent = self.STEP + "Urgent needs: hunger 30%. I may set the step aside."
+        aside = self._decide(llm, bread, urgent)
+        self.assertEqual((aside["plan_step"], aside["plan_defer_reason"]), ("defer", "urgent_need"))
+        self.assertIsNone(self._decide(llm, water)["plan_defer_reason"])     # no plan step
+
+    def test_the_planner_answers_the_step_fields_from_the_listed_sets(self):
+        from core.planning.planning_system import PLAN_GENERATION_PROMPT, format_categories
+        from core.evaluation.scripted_llm import NEED_GOALS, SERVES
+        prompt = PLAN_GENERATION_PROMPT.format(
+            goal_description=NEED_GOALS["thirst"][0], needs_summary="", emotions_summary="",
+            world_context="", learned_lessons="", action_categories=format_categories(["drink", "rest"]),
+            places="Coupa Cafe; Jenbina's House")
+        steps = json.loads(ScriptedLLM(seed=0, structure_error_rate=0.0).invoke(prompt).content)["steps"]
+        for step in steps:
+            self.assertEqual(step["action_category"], "drink")
+            self.assertIn(step["destination"], (None, "Coupa Cafe", "Jenbina's House"))
+        spoilt = ScriptedLLM(seed=0, structure_error_rate=1.0)
+        for _ in range(5):
+            for step in json.loads(spoilt.invoke(prompt).content)["steps"]:
+                self.assertTrue("action_category" not in step or "destination" not in step
+                                or step["action_category"] == "self-care"
+                                or step["destination"] == "somewhere nearby")
+        self.assertIn("thirst", SERVES["drink"])
+
+    def test_the_world_offers_a_way_to_do_the_step_when_it_can(self):
+        from core.evaluation.scripted_llm import _intention
+        text = "=== WHAT SHE MEANS TO DO NEXT (the step of her plan) ===\nStep: x\nCategory: be_creative\n\n"
+        self.assertEqual(_intention(text), ("be_creative", None))
+        self.assertEqual(_intention(text.replace("\n\n", "\nPlace: Coupa Cafe\n\n")), ("be_creative", "Coupa Cafe"))
+        self.assertEqual(_intention("no such section"), (None, None))
+
     def test_actions_fit_the_time_of_day(self):
         self.assertFalse(suits_time("Have breakfast at Coupa Cafe", "evening"))
         self.assertFalse(suits_time("Go to bed", "morning"))
@@ -290,6 +339,16 @@ class TestReplay(unittest.TestCase):
         self.assertGreaterEqual(metrics["actions"]["credited_share"], 0.95)
         self.assertGreaterEqual(metrics["goals_and_plans"]["goals_advanced"], 5)
         self.assertGreaterEqual(metrics["goals_and_plans"]["goals_completed"], 1)
+
+    def test_plans_are_carried_through(self):
+        # A day of seed 0: steps are structured, followed by what she does and
+        # finished; raise the baseline when a change improves it, never lower it.
+        plans = compute_metrics(replay(96, seed=0).records).plans
+        self.assertGreaterEqual(plans["structured_share"], 0.9)
+        self.assertGreaterEqual(plans["plans_finished"], PLAN_BASELINE["plans_finished"])
+        self.assertGreaterEqual(plans["completion_rate"], PLAN_BASELINE["completion_rate"])
+        self.assertGreaterEqual(plans["follow_rate"], PLAN_BASELINE["follow_rate"])
+        self.assertEqual(plans["steps_completed"] + plans["steps_in_progress"], plans["steps_followed"])
 
     def test_she_remembers_and_looks_back_once_a_night(self):
         for sleep in (True, False):
@@ -375,6 +434,29 @@ class TestMetricFunctions(unittest.TestCase):
         self.assertEqual(metrics.robustness["llm_calls_per_beat_by_kind"], {"decide": 0.67, "goals": 0.67, "world": 1.0})
         self.assertEqual(metrics.movement["places_visited"], 2)
         self.assertEqual((metrics.steps, metrics.beats, metrics.sleep_steps), (3, 3, 0))
+
+    def test_plans(self):
+        def step(result, followed, reason=None, claim=None, excused=False, structured=True):
+            return {"result": result, "followed": followed, "reason": reason, "claim": claim,
+                    "excused": excused, "structured": structured}
+        records = [
+            record(0, plan_progress=step("step_completed", True, claim="defer")),
+            record(1, plan_progress=step("step_in_progress", True)),
+            record(2, plan_progress=step("step_suspended", False, "urgent_need", "defer", excused=True)),
+            record(3, plan_progress=step("step_overridden", False, None, "follow")),
+            record(4, plan_progress=step("step_overridden", False, "not_possible", "defer", structured=False)),
+            record(5, kind="sleep"),
+            record(6, events=[{"kind": "plan", "event": "completed"}],
+                   plans={"total": 5, "active": 1, "completed": 2, "failed": 1, "replanned": 1}),
+        ]
+        self.assertEqual(compute_metrics(records).plans, {
+            "steps_evaluated": 5, "structured_share": 0.8, "steps_followed": 2, "follow_rate": 0.4,
+            "steps_completed": 1, "steps_in_progress": 1, "false_follow_claims": 1, "deferred": 3,
+            "deferred_by_reason": {"none": 1, "not_possible": 1, "urgent_need": 1}, "suspended": 1,
+            "plans_finished": 1, "plans_ended": 4, "completion_rate": 0.5,
+        })
+        self.assertIn("none 1, not_possible 1, urgent_need 1",
+                      format_table({"plans": compute_metrics(records).plans}))
 
     def test_memory(self):
         records = [

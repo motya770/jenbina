@@ -87,6 +87,9 @@ class BeatRecord:
     episodes_available: int = 0
     day_summary: str = ""
     look_back_calls: int = 0
+    # What the plan step's evaluation found in a beat ({} without a step):
+    # result, followed, claim, reason, excused, structured.
+    plan_progress: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -303,6 +306,7 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
     record.held_back = bool(result["held_back"])
     record.fell_asleep = bool(result["fell_asleep"])
     record.recalled = int(result.get("recalled_episodes") or 0)
+    record.plan_progress = dict(result.get("plan_progress") or {})
     if recall_seconds is not None:
         recall_seconds.append(float(result.get("recall_seconds") or 0.0))
     label_for = getattr(llm, "label_for", None)

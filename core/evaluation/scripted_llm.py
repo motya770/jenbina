@@ -17,7 +17,12 @@ destination of the action it picked (so crediting through them is an upper
 bound a live LLM can only approach), ``plan_step`` and the goal and lesson
 ids it judges by the rules in ``_structure``. At ``structure_error_rate``
 it leaves out or garbles one field, so the fallback to the sentence keeps
-being exercised. A prompt with no known marker raises
+being exercised. With a structured plan step it acts as a committed model:
+the world offers a way to do the step when it can (``_intention``), the
+deliberation favours it unless a need is urgent, and the decision says
+``follow`` only when the action matches the step, else ``defer`` with a
+reason (``_commitment``); at the same rate it spoils ``plan_defer_reason``
+and the planner's step fields. A prompt with no known marker raises
 ``UnknownPromptError`` and is also kept in ``unknown``, because several
 chains swallow exceptions from the LLM.
 """
@@ -106,6 +111,13 @@ SERVES: dict[str, frozenset[str]] = {
 # out, or given a value the beat cannot use.
 _GARBLED = {"action_category": "self-care", "destination": "somewhere nearby", "plan_step": "maybe",
             "goal_ids": "all of them", "lesson_ids": "yes"}
+# The same for the reason a plan step is set aside, and for a plan step's fields.
+_PLAN_GARBLED = {"plan_defer_reason": "because"}
+_STEP_GARBLED = {"action_category": "self-care", "destination": "somewhere nearby"}
+# How much a committed model favours an action that carries out its plan step.
+COMMITMENT_WEIGHT = 4.0
+# And an action that serves an urgent need shown with the plan step.
+URGENT_WEIGHT = 3.0
 
 
 class UnknownPromptError(RuntimeError):
@@ -162,6 +174,28 @@ def _bullets(block: str) -> list[str]:
     return [line[2:].strip() for line in block.splitlines() if line.startswith("- ")]
 
 
+def _plan_line(text: str, name: str) -> Optional[str]:
+    """The value of a ``Step category``/``Step place`` line, ``None`` if absent."""
+    found = re.search(r"^" + re.escape(name) + r": (.+)$", text, re.MULTILINE)
+    return found.group(1).strip() if found else None
+
+
+def _urgent(text: str) -> list[str]:
+    """The needs an ``Urgent needs: hunger 40%, ...`` line names."""
+    found = re.search(r"Urgent needs: (.+?)\. ", text)
+    if not found:
+        return []
+    return [part.strip().split(" ")[0] for part in found.group(1).split(",") if part.strip()]
+
+
+def _intention(text: str) -> tuple[Optional[str], Optional[str]]:
+    """The category and place of the step the world prompt says she means to do."""
+    block = _section(text, "=== WHAT SHE MEANS TO DO NEXT", "\n\n")
+    category = re.search(r"^Category: (\w+)$", block, re.MULTILINE)
+    place = re.search(r"^Place: (.+)$", block, re.MULTILINE)
+    return (category.group(1) if category else None), (place.group(1).strip() if place else None)
+
+
 def suits_time(text: str, time_of_day: str) -> bool:
     """Whether an action sentence makes sense at this time of day."""
     lower = text.lower()
@@ -187,6 +221,8 @@ class ScriptedLLM:
         self.unknown: list[str] = []
         self._labels: dict[str, Optional[str]] = {}
         self._destinations: dict[str, Optional[str]] = {}
+        # The actions of the latest scene, to know whether a plan step was possible.
+        self._scene: list[str] = []
         self._lock = threading.Lock()
 
     # -- the LLM interface -------------------------------------------------
@@ -238,9 +274,29 @@ class ScriptedLLM:
                 continue
             eligible.setdefault(case.key, []).append(case)
 
+        # A way to carry out her next plan step, when it is possible here and now.
+        intent_key, intent_place = _intention(text)
+        if intent_place is not None:
+            if intent_key is None:
+                there = sorted(k for k, cs in eligible.items()
+                               if k is not None and any(c.destination == intent_place for c in cs))
+                intent_key = there[0] if there else None
+            there = [c for c in eligible.get(intent_key, []) if c.destination == intent_place]
+            if there:
+                eligible[intent_key] = there
+            else:
+                intent_key = None   # not possible here and now: nothing to offer for it
+        if intent_key is not None and intent_key in eligible:
+            # A fresh way to do it rather than repeating what she just did.
+            recent = set(_bullets(_section(text, "=== RECENT ACTIONS (most recent last) ===\n", "\n\n")))
+            fresh = [c for c in eligible[intent_key] if c.text not in recent]
+            if fresh:
+                eligible[intent_key] = fresh
         keys = [key for key in eligible if key is not None]
         chosen: list[Optional[str]] = []
         wanted = ["eat", "drink", "sleep" if time_of_day == "night" or sleep < 50 else "rest"]
+        if intent_key is not None and intent_key in eligible:
+            wanted.insert(0, intent_key)
         if hunger < 60:
             wanted.append("eat")
         for key in wanted:
@@ -263,6 +319,7 @@ class ScriptedLLM:
                 case = next(c for c in self.cases if c.text == case_text)
                 self._labels[case_text] = case.key
                 self._destinations[case_text] = case.destination
+            self._scene = list(actions)
         return {
             "list_of_descriptions": [
                 f"It is {time_of_day} at {place}.",
@@ -316,6 +373,9 @@ class ScriptedLLM:
             "time_of_day": time_match.group(1) if time_match else "morning",
             "avoid": recent,
             "plan_hint": hint.group(1).strip() if hint else None,
+            "plan_category": _plan_line(text, "Step category"),
+            "plan_place": _plan_line(text, "Step place"),
+            "urgent": _urgent(text),
         }
 
     def _weight(self, action: str, assessment: dict) -> float:
@@ -345,7 +405,21 @@ class ScriptedLLM:
         hint = (assessment.get("plan_hint") or "").lower()
         if hint and hint in action.lower():
             weight *= 2.0
+        category, place = assessment.get("plan_category"), assessment.get("plan_place")
+        if (category or place) and not assessment.get("urgent") and self._carries_out(action, category, place):
+            weight *= COMMITMENT_WEIGHT
+        # Urgent needs named with the plan step come first.
+        if key is not None and set(assessment.get("urgent") or ()) & SERVES.get(key, frozenset()):
+            weight *= URGENT_WEIGHT
         return weight
+
+    def _carries_out(self, action: str, category: Optional[str], place: Optional[str]) -> bool:
+        """Whether an offered action does the plan step (its key and its place)."""
+        with self._lock:
+            if action not in self._labels:
+                return False
+            key, destination = self._labels[action], self._destinations.get(action)
+        return (category is None or key == category) and (place is None or destination == place)
 
     def _answer_deliberate(self, text: str, rng: random.Random) -> dict:
         try:
@@ -362,6 +436,12 @@ class ScriptedLLM:
         while pool and len(candidates) < 3:
             pick = rng.choices(range(len(pool)), weights=[w for _, w in pool])[0]
             candidates.append(pool.pop(pick))
+        # A committed model always weighs the action that carries out its plan step.
+        category, place = assessment.get("plan_category"), assessment.get("plan_place")
+        if (category or place) and not assessment.get("urgent") and candidates:
+            doing = [item for item in pool if self._carries_out(item[0], category, place)]
+            if doing and not any(self._carries_out(a, category, place) for a, _ in candidates):
+                candidates[-1] = max(doing, key=lambda item: item[1])
         candidates.sort(key=lambda item: item[1], reverse=True)
         return {"candidates": [
             {"action": action, "pros": ["addresses what I need right now"], "cons": ["takes time"],
@@ -379,6 +459,8 @@ class ScriptedLLM:
             return {"error": "No candidates to choose from."}
         roll = rng.random()
         index = 0 if roll < 0.75 or len(candidates) == 1 else (1 if roll < 0.92 or len(candidates) == 2 else 2)
+        if index and roll < 0.92 and self._committed_to(candidates[0]["action"], text):
+            index = 0   # told that carrying out the step is what she does now, she does it
         chosen = candidates[index]["action"]
         decision = {
             "chosen_action": chosen,
@@ -389,13 +471,56 @@ class ScriptedLLM:
             "confidence": round(rng.uniform(0.5, 0.9), 2),
         }
         decision.update(self._structure(chosen, text))
+        decision.update(self._commitment(chosen, decision["plan_step"], text))
         if rng.random() < self.structure_error_rate:
             field = rng.choice(sorted(_GARBLED))
             if rng.random() < 0.5:
                 del decision[field]
             else:
                 decision[field] = _GARBLED[field]
+        if decision.get("plan_defer_reason") is not None and rng.random() < self.structure_error_rate:
+            field = rng.choice(sorted(_PLAN_GARBLED))
+            if rng.random() < 0.5:
+                del decision[field]
+            else:
+                decision[field] = _PLAN_GARBLED[field]
         return decision
+
+    def _committed_to(self, action: str, text: str) -> bool:
+        """Whether ``action`` carries out a structured plan step and no need is urgent."""
+        plan = _section(text, "Current plan step:\n", "\n\nActive goals")
+        category, place = _plan_line(plan, "Step category"), _plan_line(plan, "Step place")
+        return bool(category or place) and not _urgent(plan) and self._carries_out(action, category, place)
+
+    def _commitment(self, chosen: str, plan_step: Optional[str], text: str) -> dict:
+        """``plan_step`` and ``plan_defer_reason`` as a committed model gives them.
+
+        With a structured step (``Step category``/``Step place`` shown) the
+        action follows it only when its key and place match; otherwise it is
+        set aside, for an urgent need when one is shown and the action serves
+        it, as not possible when no offered action did the step, and else
+        with the urgent need (if any) or "not possible" as the excuse. A step
+        without structure keeps ``plan_step`` and gives the same reasons.
+        """
+        plan = _section(text, "Current plan step:\n", "\n\nActive goals")
+        if plan_step is None:
+            return {"plan_defer_reason": None}
+        category, place = _plan_line(plan, "Step category"), _plan_line(plan, "Step place")
+        if category or place:
+            plan_step = "follow" if self._carries_out(chosen, category, place) else "defer"
+        if plan_step == "follow":
+            return {"plan_step": plan_step, "plan_defer_reason": None}
+        urgent = _urgent(plan)
+        with self._lock:
+            key = self._labels.get(chosen)
+            scene = list(self._scene)
+        if urgent and set(urgent) & SERVES.get(key or "", frozenset()):
+            reason = "urgent_need"
+        elif (category or place) and not any(self._carries_out(a, category, place) for a in scene):
+            reason = "not_possible"
+        else:
+            reason = "urgent_need" if urgent else "not_possible"
+        return {"plan_step": plan_step, "plan_defer_reason": reason}
 
     def _structure(self, chosen: str, text: str) -> dict:
         """The structured fields for ``chosen``, judged simply.
@@ -520,21 +645,48 @@ class ScriptedLLM:
         achieved = rng.random() < 0.6
         return {"achieved": achieved, "explanation": "Enough has changed." if achieved else "Not there yet."}
 
-    def _steps(self, goal: str, rng: random.Random) -> dict:
+    def _steps(self, goal: str, rng: random.Random, text: str = "") -> dict:
         need = _GOAL_NEEDS.get(goal.strip())
         phrases = list(NEED_GOALS[need][1]) if need else ["think it through", "take a first small step"]
         count = rng.randint(2, min(3, len(phrases)))
-        return {"steps": [
+        steps = [
             {"description": phrase.capitalize(), "action_hint": phrase,
              "expected_outcome": f"{phrase} done", "estimated_cycles": rng.randint(1, 3)}
             for phrase in phrases[:count]
-        ]}
+        ]
+        if "Action categories" in text:
+            for step in steps:
+                step.update(self._step_structure(need, text, rng))
+        return {"steps": steps}
+
+    def _step_structure(self, need: Optional[str], text: str, rng: random.Random) -> dict:
+        """A step's category (one the prompt lists that serves the goal's
+        need) and now and then a place where such an action is done; at
+        ``structure_error_rate`` one field is left out or garbled."""
+        listed = [line.split(":")[0].strip()
+                  for line in _bullets(_section(text, "Action categories (the need an action mainly serves):\n",
+                                                "\n\nPlaces: "))]
+        places = _section(text, "\nPlaces: ", "\n").split("; ")
+        fitting = sorted(key for key in listed if need in SERVES.get(key, frozenset()))
+        category = rng.choice(fitting) if fitting else "none"
+        destination = None
+        sites = sorted({c.destination for c in self.cases if c.key == category and c.destination in places})
+        if sites and rng.random() < 0.3:
+            destination = rng.choice(sites)
+        fields = {"action_category": category, "destination": destination}
+        if rng.random() < self.structure_error_rate:
+            name = rng.choice(sorted(_STEP_GARBLED))
+            if rng.random() < 0.5:
+                del fields[name]
+            else:
+                fields[name] = _STEP_GARBLED[name]
+        return fields
 
     def _answer_plan(self, text: str, rng: random.Random) -> dict:
-        return self._steps(_section(text, "Goal: ", "\n"), rng)
+        return self._steps(_section(text, "Goal: ", "\n"), rng, text)
 
     def _answer_replan(self, text: str, rng: random.Random) -> dict:
-        return self._steps(_section(text, "Original Goal: ", "\n"), rng)
+        return self._steps(_section(text, "Original Goal: ", "\n"), rng, text)
 
     # -- looking back on a day ---------------------------------------------
 

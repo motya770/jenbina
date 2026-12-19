@@ -5,7 +5,9 @@ Part A scores how her chosen actions are credited (action key and
 destination) on labelled sentences: first the text heuristics alone, then
 the beat's resolver on decisions that carry the labelled fields, none, or
 invalid ones (the last two fall back to the heuristics). Part B replays N steps of her life with
-a scripted LLM and prints behaviour metrics. Neither needs an API key.
+a scripted LLM and prints behaviour metrics, plans included (steps followed,
+deferred by reason, completed, plans finished, completion rate). Neither
+needs an API key.
 
 Usage:
     python run_eval.py                      # 96 steps (one day), seed 0
