@@ -103,6 +103,8 @@ def record_plan_step(log: EventLog, step_result: Optional[str], goal_description
         return log.record(make_plan("step_completed", goal_description, step_description))
     if step_result == "step_overridden":
         return log.record(make_plan("overridden", goal_description, step_description))
+    if step_result == "step_suspended":
+        return log.record(make_plan("suspended", goal_description, step_description))
     return None
 
 

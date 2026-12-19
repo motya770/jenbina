@@ -7,6 +7,7 @@ from ..fix_llm_json import fix_llm_json
 from ..environment.world_state import WorldState
 from ..environment.location_system import known_location_names
 from ..needs.maslow_decision_chain import format_action_categories
+from ..planning.planning_system import urgent_needs
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +149,7 @@ Respond in JSON with:
 - action_category: exactly one category name from the list above, or "none" if the action serves no need
 - destination: exactly one name from Places if the action takes me there, or null if I stay where I am
 - plan_step: "follow" if the action carries out the current plan step, "defer" if I am setting it aside, null if there is no plan step
+- plan_defer_reason: when plan_step is "defer", why: "urgent_need" (one of the urgent needs shown with the step comes first), "not_possible" (the step cannot be done here and now), or "plan_obsolete" (the plan no longer makes sense); null otherwise
 - goal_ids: ids of the active goals this action moves forward ([] if none)
 - lesson_ids: ids of the lessons I am applying ([] if none)
 - confidence: 0.0 to 1.0, how sure I am that this is the right choice
@@ -201,7 +203,7 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
     structure the beat acts on: ``action_category`` (an executor action key
     or "none"), ``destination`` (one of ``destinations``, by default the
     described world's places, or null), ``plan_step`` ("follow", "defer" or
-    null), ``goal_ids``, ``lesson_ids`` and ``confidence``. Any of them may
+    null), ``plan_defer_reason`` (one of ``DEFER_REASONS`` or null), ``goal_ids``, ``lesson_ids`` and ``confidence``. Any of them may
     be missing or wrong; the beat checks them and falls back to the text.
     """
 
@@ -274,7 +276,9 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
 
         current_plan_step = "No active plan."
         if person.planning_system is not None:
-            current_plan_step = person.planning_system.format_plan_for_prompt()
+            # Following the step is the default unless a need is urgent.
+            current_plan_step = person.planning_system.format_plan_for_prompt(
+                urgent=urgent_needs(maslow_needs))
 
         working_memory = person.working_memory.format_for_prompt()
 

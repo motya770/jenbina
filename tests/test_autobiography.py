@@ -78,6 +78,8 @@ class TestEpisodes(unittest.TestCase):
             make_plan("step_completed", "Learn to paint", "Buy brushes"),
             make_plan("replanned", "Learn to paint", "Watch a lesson"),
             make_plan("overridden", "Learn to paint", "Buy brushes"),
+            make_plan("suspended", "Learn to paint", "Buy brushes"),
+            make_plan("completed", "Learn to paint", ""),
             make_move("Jenbina's House", "Coupa Cafe"),
             make_sleep("chose"), make_wake(timedelta(hours=7), "morning"),
             make_body("weak", False),

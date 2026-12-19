@@ -45,7 +45,7 @@ def build_env(module):
     }
     patches = patch.multiple(
         module,
-        create_world_description_system=lambda llm: (lambda person, world, recent_actions="": WORLD_JSON),
+        create_world_description_system=lambda llm: (lambda person, world, recent_actions="", **k: WORLD_JSON),
         create_meta_cognitive_action_chain=lambda **k: dict(ACTION),
         create_asimov_check_system=lambda llm: (lambda resp: {"compliant": True}),
         analyze_emotion_impact=lambda **k: {"joy": 8},
@@ -82,9 +82,9 @@ def _plan_fixture(person):
     old = Plan("old goal", 0, [PlanStep("done step", "", "", status="completed")], status="completed")
     new = Plan("new goal", 1, [PlanStep("call a friend", "", "", status="active")], status="active")
     person.planning_system.plans = [old, new]
-    person.goal_system.goals = [Goal("old goal", "short_term", [], []), Goal("new goal", "short_term", [], [])]
+    person.goal_system.goals = [Goal("old goal", "short_term", [], []), Goal("new goal", "long_term", [], [])]
 
-    def finish_step(experience):
+    def finish_step(experience, evidence=None):
         new.steps[0].status = "completed"
         new.status = "completed"
         return "step_completed"

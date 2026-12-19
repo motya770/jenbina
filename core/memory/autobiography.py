@@ -321,8 +321,10 @@ def episode_from_event(event: TimelineEvent, place: str = "",
             text, importance = f"I finished a step of my plan: {step}", 0.25
         elif what == "replanned":
             text, importance = f"I changed my plan for: {goal}", 0.3
-        else:
+        elif what == "suspended":
             text, importance = "I set my plan aside for something more urgent", 0.15
+        else:
+            text, importance = "I set my plan aside", 0.15
     elif kind == SLEEP:
         collapsed = detail.get("reason") == "collapsed"
         text = "I collapsed from exhaustion" if collapsed else "I fell asleep"

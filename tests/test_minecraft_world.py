@@ -778,7 +778,7 @@ class TestRunnerInMinecraft(unittest.TestCase):
 
     def test_without_a_provider_the_runner_is_the_palo_alto_runner(self):
         del self.context["world_provider"]
-        self.world_chain.return_value = lambda person, world, recent_actions="": json.dumps(
+        self.world_chain.return_value = lambda person, world, recent_actions="", **k: json.dumps(
             {"list_of_descriptions": [], "list_of_actions": ["Walk to Coupa Cafe"]})
         self.decide.return_value = dict(ACTION)
         result = self.run_beat()

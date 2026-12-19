@@ -26,6 +26,7 @@ from core.cognition.enhanced_action_decision_chain import create_meta_cognitive_
 from core.emotions.emotion_analysis_chain import analyze_emotion_impact
 from core.interaction.chat_handler import generate_proactive_message, history_context
 from core.connect import get_llm
+from core.planning.planning_system import StepEvidence, defer_reason, urgent_needs
 from core.heartbeat.rhythm import should_fall_asleep
 from core.heartbeat.store import address_name
 from core.timeline import (
@@ -456,15 +457,47 @@ def remember_moment(person, now: datetime, query: str):
     return text, count, time.perf_counter() - started
 
 
-def credit_completed_plan(plan, goal_system, amount=0.3):
-    """Finishing a plan advances the goal it was made for, once. Returns the goal."""
+# How far finishing a plan takes its goal, by the goal's horizon: a
+# short-term goal is reached; a longer one is only advanced (its next plan
+# carries on).
+PLAN_FINISH_ADVANCE = {"mid_term": 0.5, "long_term": 0.3}
+
+
+def credit_completed_plan(plan, goal_system, amount=None):
+    """Finishing a plan advances the goal it was made for, once, and reaches a
+    short-term goal. ``amount`` overrides the advance. Returns the goal."""
     if plan is None or goal_system is None or getattr(plan, "goal_id", None) is None:
         return None
     for goal in getattr(goal_system, "goals", []):
         if goal.description == plan.goal_description and goal.is_active():
-            goal.advance(amount)
+            if amount is None and goal.horizon == "short_term":
+                goal.advance(1.0)
+                goal.complete()
+            else:
+                goal.advance(amount if amount is not None else PLAN_FINISH_ADVANCE.get(goal.horizon, 0.3))
             return goal
     return None
+
+
+def plan_evidence(decision: dict, matched_action, outcome, location, urgent) -> StepEvidence:
+    """What a beat shows about her plan step (pure).
+
+    In the described world what she attempted is what was credited
+    (``matched_action``). In a real world the attempt is the key of the
+    action the world ran and the credit only what the bridge says happened
+    (``outcome.need_key``, ``None`` when it failed).
+    """
+    if outcome is not None:
+        action = getattr(outcome, "action", None)
+        attempted = getattr(action, "need_key", None) if action is not None else None
+        credited = outcome.need_key
+    else:
+        attempted = credited = matched_action
+    return StepEvidence(
+        attempted_key=attempted, credited_key=credited, location=location,
+        defer_reason=defer_reason((decision or {}).get("plan_defer_reason")),
+        urgent=dict(urgent or {}),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +538,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         verdict taken before acting), held_back (True when that verdict
         stopped her: nothing was done and ``matched_action`` is ``None``),
         recalled_episodes and recall_seconds (what she remembered before
-        deciding, and how long recalling it took).
+        deciding, and how long recalling it took), plan_progress (what the
+        plan step's evaluation found, ``None`` without one).
 
     Raises:
         BeatFailed: the decision had no usable chosen action. Nothing is
@@ -593,11 +627,14 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
 
     # Plan, goals, working memory
     active_plan_step = None
+    intention = "Nothing in particular."
     if person.planning_system is not None:
         result = person.planning_system.get_current_step()
         if result:
             _, step = result
             active_plan_step = {"description": step.description, "action_hint": step.action_hint}
+            # The described world is told what she means to do, so it can offer a way to do it.
+            intention = person.planning_system.format_intention()
 
     active_goals_data = []
     if person.goal_system is not None:
@@ -711,7 +748,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     print(f"  [2] Running world, monologue in parallel...")
     with ThreadPoolExecutor(max_workers=2) as executor:
         world_future = (
-            executor.submit(world_chain, person, world, recent_actions=recent_actions_str)
+            executor.submit(world_chain, person, world, recent_actions=recent_actions_str, intention=intention)
             if world_chain is not None else None
         )
         if monologue_kwargs is not None:
@@ -942,11 +979,16 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         "time_of_day": world_summary.get("time", {}).get("time_of_day", "unknown"),
         "weather": world_summary.get("weather", {}).get("description", "unknown"),
     }
-    # The planner is told what this world offers, so plan steps are doable here.
+    # The planner is told what this world offers, so plan steps are doable here:
+    # in a real world a step's category is one of the keys its scene offers and
+    # it names no place; in the described world any key and any known place.
     plan_ctx = dict(world_ctx, possible_actions="; ".join(scene.labels)) if scene is not None else world_ctx
+    plan_categories = sorted({a.need_key for a in scene.actions}) if scene is not None else None
+    plan_places = () if scene is not None else None
 
     lesson_stats = {}
     experience = None
+    plan_progress = None
     goals_before = snapshot_goals(person.goal_system)
 
     # Held back, she did nothing: there is no experience to learn from, no
@@ -997,7 +1039,11 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         if person.planning_system is not None:
             print(f"  Evaluating plan progress...")
             step_before = person.planning_system.get_current_step()
-            step_result = person.planning_system.evaluate_step(experience)
+            step_result = person.planning_system.evaluate_step(
+                experience, plan_evidence(action_response, matched_action, outcome,
+                                          context.get("jenbina_location"), urgent_needs(person.maslow_needs, needs_at_action)),
+            )
+            plan_progress = person.planning_system.last_evaluation
             if step_before:
                 plan_before, step_obj = step_before
                 record_plan_step(event_log, step_result, plan_before.goal_description, step_obj.description)
@@ -1012,10 +1058,12 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                     _, next_step = current
                     print(f"  Next step: {next_step.description}")
             elif step_result == "step_overridden":
-                print(f"  Plan step overridden by urgent needs.")
+                print(f"  Plan step set aside ({(plan_progress or {}).get('reason') or 'no reason'}).")
+            elif step_result == "step_suspended":
+                print(f"  Plan step set aside for an urgent need; the plan waits.")
 
             replan_result = person.planning_system.check_for_replan(
-                needs=needs_after, world_context=plan_ctx,
+                needs=needs_after, world_context=plan_ctx, categories=plan_categories, places=plan_places,
             )
             if replan_result is not None:
                 record_replan(event_log, replan_result)
@@ -1043,6 +1091,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                             emotions=emotions_after,
                             world_context=plan_ctx,
                             lessons=lesson_stats.get("lessons", []),
+                            categories=plan_categories,
+                            places=plan_places,
+                            goal_horizon=goal.horizon,
                         )
 
     # Identity updates
@@ -1161,4 +1212,5 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         "held_back": held_back,
         "recalled_episodes": recalled_count,
         "recall_seconds": recall_seconds,
+        "plan_progress": plan_progress,
     }

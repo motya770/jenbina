@@ -155,8 +155,10 @@ def make_plan(event: str, goal: str, step: str) -> TimelineEvent:
         title = f"Replanned: {goal}, first step {step}"
     elif event == "completed":
         title = f"Plan finished: {goal}"
+    elif event == "suspended":
+        title = "Plan step set aside for an urgent need"
     else:
-        title = "Plan step skipped for an urgent need"
+        title = "Plan step set aside"
     return TimelineEvent(PLAN, title, {"event": event, "goal": goal, "step": step})
 
 
