@@ -373,8 +373,10 @@ class TestMetaCognitiveActionChain(unittest.TestCase):
         system.restore_reflection("Last time I rushed.")
         seen = {}
 
-        def action_chain(person, world_description, llm, world_state, recent_actions=None, self_reflection=None):
+        def action_chain(person, world_description, llm, world_state, recent_actions=None, self_reflection=None,
+                         destinations=None):
             seen["self_reflection"] = self_reflection
+            seen["destinations"] = destinations
             return dict(decision)
 
         with unittest.mock.patch.object(chain, "create_action_decision_chain", return_value=action_chain):
@@ -390,6 +392,16 @@ class TestMetaCognitiveActionChain(unittest.TestCase):
         self.assertEqual(insights["suggested_improvements"], ["list two alternatives"])
         self.assertEqual(insights["note_to_self"], system.last_reflection)
         self.assertEqual(system.last_reflection, "I keep choosing rest; next time weigh seeing someone.")
+
+    def test_the_decision_confidence_reaches_the_reflection(self):
+        system, seen, _ = self._decide({"chosen_action": "rest", "reasoning": "tired", "confidence": 0.82})
+        self.assertEqual(system.cognitive_history[-1].confidence, 0.82)
+        self.assertIsNone(seen["destinations"])
+        for given, expected in (("very", 0.5), (None, 0.5), (3, 1.0), (-1, 0.0), (True, 0.5)):
+            system, _, _ = self._decide({"chosen_action": "rest", "confidence": given})
+            self.assertEqual(system.cognitive_history[-1].confidence, expected, given)
+        system, _, _ = self._decide({"chosen_action": "rest"})
+        self.assertEqual(system.cognitive_history[-1].confidence, 0.5)
 
     def test_no_reflection_without_a_decision(self):
         system, _, result = self._decide({"error": "Failed to parse JSON", "original": "?"})

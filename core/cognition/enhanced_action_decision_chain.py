@@ -4,15 +4,37 @@ from typing import Dict, Any, Optional
 import json
 from ..environment.world_state import WorldState
 
-def create_meta_cognitive_action_chain(llm, person, world_description, meta_cognitive_system: MetaCognitiveSystem, world_state: Optional[WorldState] = None, recent_actions=None):
-    """Enhanced action decision with meta-cognitive monitoring"""
-    
+DEFAULT_CONFIDENCE = 0.5
+
+
+def decision_confidence(decision) -> float:
+    """The confidence the decision gave itself, within 0..1; 0.5 without one."""
+    value = decision.get("confidence") if isinstance(decision, dict) else None
+    if isinstance(value, bool):
+        return DEFAULT_CONFIDENCE
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CONFIDENCE
+    if value != value:  # NaN
+        return DEFAULT_CONFIDENCE
+    return min(1.0, max(0.0, value))
+
+
+def create_meta_cognitive_action_chain(llm, person, world_description, meta_cognitive_system: MetaCognitiveSystem, world_state: Optional[WorldState] = None, recent_actions=None, destinations=None):
+    """Enhanced action decision with meta-cognitive monitoring.
+
+    ``destinations`` are the places the decision may name (the described
+    world's by default; a real world passes none).
+    """
+
     # Get original decision with world state information. What she noticed
     # about her own thinking last time is part of what it assesses.
     action_chain = create_action_decision_chain(llm)
     original_decision = action_chain(
         person, world_description, llm, world_state, recent_actions=recent_actions,
         self_reflection=meta_cognitive_system.format_reflection_for_prompt(),
+        destinations=destinations,
     )
 
     chosen = original_decision.get("chosen_action") if isinstance(original_decision, dict) else None
@@ -58,7 +80,7 @@ def create_meta_cognitive_action_chain(llm, person, world_description, meta_cogn
         input_data=input_data,
         output_data=original_decision,
         reasoning_chain=reasoning_chain,
-        confidence=original_decision.get('confidence', 0.5)
+        confidence=decision_confidence(original_decision),
     )
     
     # Reflect on the process and get thinking strategies, in one LLM call

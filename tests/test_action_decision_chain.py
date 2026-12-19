@@ -37,7 +37,8 @@ class TestPromptTemplates(unittest.TestCase):
         self.assertEqual(set(DELIBERATE_PROMPT.input_variables), expected)
 
     def test_decide_prompt_has_required_variables(self):
-        expected = {"assessment", "deliberation"}
+        expected = {"assessment", "deliberation", "current_plan_step", "current_goals",
+                    "learned_lessons", "action_categories", "destinations"}
         self.assertEqual(set(DECIDE_PROMPT.input_variables), expected)
 
 
@@ -158,6 +159,54 @@ class TestSelfReflectionInTheAssessment(unittest.TestCase):
         section = prompt.split("What I noticed about my own thinking last time:\n", 1)[1].split("\n", 1)[0]
         self.assertEqual(len(section), SELF_REFLECTION_LIMIT)
         self.assertTrue(section.endswith("…"))
+
+
+class TestStructuredDecision(unittest.TestCase):
+    """The decide step is asked for structure next to the sentence."""
+
+    def _decide_prompt(self, person=None, **kwargs):
+        from core.person.person import Person
+        step_outputs = [json.dumps({"pressing_needs": []}), json.dumps({"candidates": []}),
+                        json.dumps({"chosen_action": "rest", "action_category": "rest"})]
+        llm = MagicMock()
+        llm.invoke.side_effect = [MagicMock(content=text) for text in step_outputs]
+        decision = create_action_decision_chain(llm)(person or Person(), None, llm, None, **kwargs)
+        self.assertEqual(decision["action_category"], "rest")
+        return llm.invoke.call_args_list[2].args[0]
+
+    def test_every_executor_key_and_place_is_offered(self):
+        from core.environment.location_system import known_location_names
+        from core.needs.maslow_decision_chain import ACTION_KEYS, ACTION_MEANINGS
+        self.assertEqual(set(ACTION_MEANINGS), set(ACTION_KEYS))
+        prompt = self._decide_prompt()
+        for key in ACTION_KEYS:
+            self.assertIn(f"- {key}: ", prompt)
+        self.assertIn("Places: " + "; ".join(known_location_names()), prompt)
+        for field in ("action_category", "destination", "plan_step", "goal_ids", "lesson_ids", "confidence"):
+            self.assertIn(f"- {field}: ", prompt)
+
+    def test_a_world_without_places_says_so(self):
+        self.assertIn("Places: none here", self._decide_prompt(destinations=()))
+
+    def test_goal_and_lesson_ids_and_the_plan_step_are_shown(self):
+        from core.goals.goal_system import Goal, GoalSystem
+        from core.learning.learning_system import LearningSystem, Lesson
+        from core.person.person import Person
+        from core.planning.planning_system import Plan, PlanningSystem, PlanStep
+        person = Person()
+        person.goal_system = GoalSystem(MagicMock())
+        goal = Goal("Eat well", "short_term", ["hunger"], ["eat"])
+        person.goal_system.goals.append(goal)
+        person.learning_system = LearningSystem(MagicMock())
+        lesson = Lesson("Tea calms me", "action_outcome", "c", "drink tea")
+        person.learning_system.lessons.append(lesson)
+        person.planning_system = PlanningSystem(MagicMock())
+        plan = Plan("Eat well", 0, steps=[PlanStep("Cook", "cook lunch", "fed", status="active")])
+        person.planning_system.plans.append(plan)
+        prompt = self._decide_prompt(person)
+        self.assertIn(f"[{goal.id}] [short_term] Eat well", prompt)
+        self.assertIn(f"[{lesson.id}] [action_outcome] Tea calms me", prompt)
+        self.assertIn("Suggested action: cook lunch", prompt)
 
 
 if __name__ == "__main__":
