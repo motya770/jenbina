@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass, field
 from statistics import mean
 from typing import Any, Iterable, Optional, Sequence
 
+from core.learning.prediction import NOTABLE_SURPRISE
+
 from .replay import BeatRecord
 from .scripted_llm import NEED_LEVELS
 
@@ -146,6 +148,30 @@ def memory_metrics(records: Sequence[BeatRecord]) -> dict:
     }
 
 
+def prediction_metrics(records: Sequence[BeatRecord]) -> dict:
+    """What she expected of her actions against what happened.
+
+    ``predicted_share`` is over the beats she acted in (not held back);
+    ``hit_rate``, ``mean_surprise`` and ``calibration_gap`` (mean chance she
+    gave minus hit rate: above 0 is overconfident) are over the beats whose
+    prediction was compared with an outcome.
+    """
+    done = [r for r in records if r.kind == "beat" and r.chosen_action and not r.held_back]
+    checked = [r for r in done if r.surprise is not None]
+    hits = sum(1 for r in checked if r.prediction_held)
+    return {
+        "predicted_share": round(sum(1 for r in done if r.predicted) / len(done), 3) if done else 0.0,
+        "checked": len(checked),
+        "hit_rate": round(hits / len(checked), 3) if checked else None,
+        "mean_surprise": round(mean(r.surprise for r in checked), 3) if checked else None,
+        "notable_surprises": sum(1 for r in checked if r.surprise >= NOTABLE_SURPRISE),
+        "calibration_gap": round(mean(r.chance for r in checked) - hits / len(checked), 3) if checked else None,
+        "lessons_reinforced": sum(r.lessons_reinforced_by_prediction for r in records),
+        "lessons_contradicted": sum(r.lessons_contradicted_by_prediction for r in records),
+        "early_extractions": sum(r.early_extractions for r in records),
+    }
+
+
 @dataclass
 class ReplayMetrics:
     steps: int
@@ -158,6 +184,7 @@ class ReplayMetrics:
     robustness: dict = field(default_factory=dict)
     movement: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
+    predictions: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -175,6 +202,7 @@ def compute_metrics(records: Sequence[BeatRecord]) -> ReplayMetrics:
         robustness=robustness_metrics(records),
         movement=movement_metrics(records),
         memory=memory_metrics(records),
+        predictions=prediction_metrics(records),
     )
 
 

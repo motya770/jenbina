@@ -21,7 +21,8 @@ SLEEP = "sleep"
 WAKE = "wake"
 GAP = "gap"
 BODY = "body"
-KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP, BODY)
+SURPRISE = "surprise"
+KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP, BODY, SURPRISE)
 
 ACTION_TITLE_LIMIT = 90
 MOOD_MIN_DELTA = 1.0
@@ -194,6 +195,37 @@ def make_body(condition: str, started: bool, needs=(), health: float | None = No
     if health is not None:
         detail["health"] = round(float(health), 1)
     return TimelineEvent(BODY, template.format(needs=listed), detail)
+
+
+def _needs_words(needs) -> str:
+    words = [str(name).replace("_", " ") for name in needs or ()]
+    if not words:
+        return ""
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def make_surprise(action: str, expected, improved, missed, performed: bool, held: bool,
+                  chance: float, surprise: float) -> TimelineEvent:
+    """An outcome of her own action that differed from what she expected."""
+    what = shorten(str(action or "").lower().rstrip("."), ACTION_TITLE_LIMIT - 30)
+    if not performed:
+        title = f"Surprised: {what} did not happen"
+    elif not held and missed:
+        title = f"Surprised: {what} did nothing for {_needs_words(missed)}"
+    elif not held:
+        title = f"Surprised: {what} did not work as expected"
+    else:
+        title = f"Surprised by how {what} turned out"
+    return TimelineEvent(SURPRISE, title, {
+        "action": str(action or ""),
+        "expected": list(expected or ()),
+        "improved": list(improved or ()),
+        "missed": list(missed or ()),
+        "performed": bool(performed),
+        "held": bool(held),
+        "chance": round(float(chance), 3),
+        "surprise": round(float(surprise), 3),
+    })
 
 
 def make_gap(gone: timedelta) -> TimelineEvent:

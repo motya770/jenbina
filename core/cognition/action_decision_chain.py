@@ -7,6 +7,7 @@ from ..fix_llm_json import fix_llm_json
 from ..environment.world_state import WorldState
 from ..environment.location_system import known_location_names
 from ..needs.maslow_decision_chain import format_action_categories
+from ..learning.prediction import NO_CALIBRATION
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +113,7 @@ DECIDE_PROMPT = PromptTemplate(
     input_variables=[
         "assessment", "deliberation", "current_plan_step", "current_goals",
         "learned_lessons", "action_categories", "destinations",
+        "prediction_record", "need_names",
     ],
     template="""You are the internal reasoning system of a simulated person.
 You have already assessed the situation and deliberated on candidate actions.
@@ -139,6 +141,8 @@ Action categories (the need an action mainly serves):
 
 Places: {destinations}
 
+How my predictions have turned out: {prediction_record}
+
 Respond in JSON with:
 - chosen_action: the selected action (must be one of the candidates)
 - reasoning: brief explanation of why this action was chosen, referencing the assessment and tradeoffs
@@ -151,6 +155,7 @@ Respond in JSON with:
 - goal_ids: ids of the active goals this action moves forward ([] if none)
 - lesson_ids: ids of the lessons I am applying ([] if none)
 - confidence: 0.0 to 1.0, how sure I am that this is the right choice
+- prediction: what I expect the action to do, {{"improves": [the needs it will raise, names from: {need_names}], "chance": 0.0 to 1.0, how likely it is to work as intended}}
 """,
 )
 
@@ -201,8 +206,11 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
     structure the beat acts on: ``action_category`` (an executor action key
     or "none"), ``destination`` (one of ``destinations``, by default the
     described world's places, or null), ``plan_step`` ("follow", "defer" or
-    null), ``goal_ids``, ``lesson_ids`` and ``confidence``. Any of them may
-    be missing or wrong; the beat checks them and falls back to the text.
+    null), ``goal_ids``, ``lesson_ids``, ``confidence`` and ``prediction``
+    (the needs she expects to improve and the chance it works; see
+    ``core/learning/prediction.py``). Any of them may be missing or wrong;
+    the beat checks them and falls back to the text (an unusable prediction
+    is no prediction).
     """
 
     def process_action_decision(
@@ -348,6 +356,9 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
                 learned_lessons=learned_lessons,
                 action_categories=format_action_categories(),
                 destinations=format_destinations(destinations),
+                prediction_record=(person.learning_system.format_calibration_for_prompt()
+                                   if person.learning_system is not None else NO_CALIBRATION),
+                need_names=", ".join(maslow_needs.needs),
             ),
         )
         chosen = decision.get("chosen_action", "unknown")

@@ -5,6 +5,7 @@ Implements:
 - "I wonder what happens if..." reasoning
 - Novelty detection
 - Boredom-driven exploration
+- Surprise: an outcome she did not expect makes her want to find out why
 """
 
 from dataclasses import dataclass, field
@@ -47,6 +48,11 @@ class CuriositySystem:
     """Tracks curiosity, boredom, novelty, and exploration opportunities."""
 
     MAX_HISTORY = 60
+    # Surprise feeds curiosity like novelty does: it is kept as a pressure
+    # that halves with every cycle observed, and adds this much at most.
+    SURPRISE_WEIGHT = 0.3
+    SURPRISE_DECAY = 0.5
+    SURPRISE_QUESTION_AT = 0.5
 
     def __init__(self):
         self.curiosity_level: float = 0.35
@@ -57,6 +63,7 @@ class CuriositySystem:
         self.open_questions: List[str] = []
         self.recent_actions: List[str] = []
         self.suggested_explorations: List[str] = []
+        self.surprise_pressure: float = 0.0
 
     def observe_cycle(
         self,
@@ -76,12 +83,14 @@ class CuriositySystem:
         self.boredom_level = self._compute_boredom(needs)
         repetition = self._repetition_score()
 
-        # Curiosity rises from novelty and boredom/repetition pressure
+        # Curiosity rises from novelty, boredom/repetition pressure and recent surprise
         self.curiosity_level = self._clamp(
-            0.25 + novelty * 0.55 + self.boredom_level * 0.35 + repetition * 0.15,
+            0.25 + novelty * 0.55 + self.boredom_level * 0.35 + repetition * 0.15
+            + self.surprise_pressure * self.SURPRISE_WEIGHT,
             0.0,
             1.0,
         )
+        self.surprise_pressure *= self.SURPRISE_DECAY
 
         self.suggested_explorations = self._find_exploration_actions(available_actions or [])
         self._refresh_questions(world_context)
@@ -92,6 +101,24 @@ class CuriositySystem:
             return
         self.recent_actions.append(a)
         self.recent_actions = self.recent_actions[-10:]
+
+    def notice_surprise(self, action: str, surprise: Optional[float]):
+        """An outcome differed from what she expected by ``surprise`` (0..1).
+
+        It raises the pressure that lifts her curiosity at the next cycles
+        and, when notable, leaves her an open question about that action.
+        """
+        if surprise is None:
+            return
+        surprise = self._clamp(float(surprise), 0.0, 1.0)
+        self.surprise_pressure = max(self.surprise_pressure, surprise)
+        self.curiosity_level = self._clamp(self.curiosity_level + surprise * self.SURPRISE_WEIGHT, 0.0, 1.0)
+        a = " ".join((action or "").split())
+        if surprise >= self.SURPRISE_QUESTION_AT and a:
+            question = f"I wonder why '{a[:80]}' did not turn out as I expected."
+            if question not in self.open_questions:
+                self.open_questions.append(question)
+                self.open_questions = self.open_questions[-12:]
 
     def should_explore(self) -> bool:
         return self.curiosity_level >= 0.58 or self.boredom_level >= 0.62
@@ -136,6 +163,7 @@ class CuriositySystem:
             "suggested_explorations": list(self.suggested_explorations[:5]),
             "recent_actions": list(self.recent_actions[-10:]),
             "recent_novelty_events": [e.to_dict() for e in self.novelty_events[-5:]],
+            "surprise_pressure": self.surprise_pressure,
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -148,6 +176,7 @@ class CuriositySystem:
             "open_questions": list(self.open_questions),
             "recent_actions": list(self.recent_actions),
             "suggested_explorations": list(self.suggested_explorations),
+            "surprise_pressure": self.surprise_pressure,
         }
 
     @classmethod
@@ -161,6 +190,7 @@ class CuriositySystem:
         s.open_questions = list(data.get("open_questions", []))
         s.recent_actions = list(data.get("recent_actions", []))
         s.suggested_explorations = list(data.get("suggested_explorations", []))
+        s.surprise_pressure = float(data.get("surprise_pressure", 0.0))
         return s
 
     def _make_signature(self, world: Dict[str, str]) -> str:

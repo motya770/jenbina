@@ -17,6 +17,7 @@ from .events import (
     make_mood,
     make_move,
     make_plan,
+    make_surprise,
     make_thought,
     mood_changes,
 )
@@ -63,6 +64,18 @@ def record_action(log: EventLog, action_response: dict, satisfaction_before: flo
         temperature,
         outcome=str(response.get("outcome", "") or ""),
         held_back=bool(response.get("held_back")),
+    ))
+
+
+def record_surprise(log: EventLog, action: str, prediction, outcome, comparison,
+                    at_least: float) -> Optional[TimelineEvent]:
+    """A surprising outcome of her own action (``core/learning/prediction.py``
+    objects), only when its surprise is at least ``at_least``."""
+    if prediction is None or outcome is None or comparison is None or comparison.surprise < at_least:
+        return None
+    return log.record(make_surprise(
+        action, prediction.improves, outcome.improved, comparison.missed, outcome.performed,
+        comparison.held, prediction.chance, comparison.surprise,
     ))
 
 

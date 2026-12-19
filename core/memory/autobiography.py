@@ -37,7 +37,7 @@ from datetime import date, datetime, timedelta
 from typing import Iterable, Optional, Sequence
 
 from core.timeline.events import (
-    ACTION, BODY, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, THOUGHT, WAKE, TimelineEvent, shorten,
+    ACTION, BODY, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, SURPRISE, THOUGHT, WAKE, TimelineEvent, shorten,
 )
 
 
@@ -230,6 +230,13 @@ def _clamp(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _need_words(names) -> str:
+    words = [str(name).replace("_", " ") for name in names or () if str(name).strip()]
+    if not words:
+        return ""
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
 def _outcome_text(outcome: str) -> str:
     """What came of an action, without anything anyone said.
 
@@ -336,6 +343,21 @@ def episode_from_event(event: TimelineEvent, place: str = "",
     elif kind == BODY:
         text = f"My body: {_lower_first(event.title)}"
         importance = 0.7 if detail.get("started") else 0.5
+    elif kind == SURPRISE:
+        # Her own action against what she expected of it; the bigger the
+        # surprise, the more it stays with her.
+        action = _lower_first(unquoted(detail.get("action") or "")).rstrip(".")
+        expected = _need_words(detail.get("expected"))
+        improved = _need_words(detail.get("improved"))
+        if not detail.get("performed"):
+            got = "it did not happen"
+        else:
+            got = f"it helped {improved}" if improved else "nothing improved"
+        sure = ""
+        if detail.get("chance") is not None:
+            sure = f" (I was {_number(detail.get('chance')):.0%} sure)"
+        text = f"I was surprised: I expected {action} to help {expected or 'me'}{sure}, but {got}"
+        importance = 0.3 + 0.6 * _clamp(_number(detail.get("surprise")))
     else:
         return None
     text = _sentence(text)

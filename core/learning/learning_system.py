@@ -2,6 +2,7 @@
 import json
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Any, Optional
 
@@ -9,6 +10,7 @@ from langchain.prompts import PromptTemplate
 from langchain.schema import HumanMessage
 
 from ..fix_llm_json import fix_llm_json
+from .prediction import NOTABLE_SURPRISE, STRONG_SURPRISE, Calibration
 
 
 # ---------------------------------------------------------------------------
@@ -64,6 +66,13 @@ class Experience:
     goal_ids: Optional[List[str]] = None
     plan_step: Optional[str] = None  # "follow" | "defer" | None
     lesson_ids: Optional[List[str]] = None
+    # What she expected and what came of it (``core/learning/prediction.py``);
+    # ``None`` when the decision made no usable prediction, or before these
+    # fields existed.
+    prediction: Optional[Dict[str, Any]] = None   # {"improves": [...], "chance": c}
+    outcome: Optional[Dict[str, Any]] = None      # {"performed", "credited", "improved"}
+    surprise: Optional[float] = None
+    prediction_held: Optional[bool] = None
 
     def to_dict(self) -> dict:
         return {
@@ -82,7 +91,21 @@ class Experience:
             "goal_ids": self.goal_ids,
             "plan_step": self.plan_step,
             "lesson_ids": self.lesson_ids,
+            "prediction": self.prediction,
+            "outcome": self.outcome,
+            "surprise": self.surprise,
+            "prediction_held": self.prediction_held,
         }
+
+    def expectation_line(self) -> str:
+        """"Expected X, got Y" for lesson extraction; empty without a prediction."""
+        if not self.prediction or self.outcome is None or self.surprise is None:
+            return ""
+        expected = ", ".join(self.prediction.get("improves") or []) or "nothing in particular"
+        improved = ", ".join(self.outcome.get("improved") or []) or "nothing"
+        got = improved if self.outcome.get("performed") else "it was not done"
+        return (f"Expected to improve: {expected} ({float(self.prediction.get('chance', 0)):.0%} sure) | "
+                f"Got: {got} | Surprise: {self.surprise:.2f}")
 
     @classmethod
     def from_dict(cls, data: dict) -> "Experience":
@@ -174,12 +197,23 @@ class LearningSystem:
 
     MAX_EXPERIENCES = 100
     LESSON_EXTRACTION_INTERVAL = 3
+    # A strongly surprising experience extracts lessons at once instead of
+    # waiting for the interval, at most once in this many experiences: at most
+    # one extra extraction call per this many beats.
+    SURPRISE_EXTRACTION_COOLDOWN = 12
 
     def __init__(self, llm):
         self.llm = llm
         self.experiences: List[Experience] = []
         self.lessons: List[Lesson] = []
         self._experience_count_since_extraction = 0
+        self._experiences_since_early_extraction = self.SURPRISE_EXTRACTION_COOLDOWN
+        # How often what she expected came true (saved with her).
+        self.calibration = Calibration()
+        # Counts for this process only (measurement): lesson updates by the
+        # rule that made them, and extractions a surprise brought forward.
+        self.lesson_updates: Counter = Counter()
+        self.early_extractions = 0
 
     # -- recording ----------------------------------------------------------
 
@@ -197,7 +231,18 @@ class LearningSystem:
         goal_ids: Optional[List[str]] = None,
         plan_step: Optional[str] = None,
         lesson_ids: Optional[List[str]] = None,
+        prediction=None,
+        outcome=None,
+        comparison=None,
     ) -> Experience:
+        """Record an action's before and after, learn from it, and sometimes
+        extract lessons.
+
+        ``prediction``, ``outcome`` and ``comparison`` (``core/learning/
+        prediction.py`` objects or their dicts) are what she expected, what
+        happened and how far they differed; without a comparison the
+        experience has no prediction and lessons are judged by satisfaction.
+        """
         needs_delta = {k: needs_after.get(k, 0) - needs_before.get(k, 0) for k in needs_before}
         emotions_delta = {k: emotions_after.get(k, 0) - emotions_before.get(k, 0) for k in emotions_before}
 
@@ -217,18 +262,33 @@ class LearningSystem:
             plan_step=decision_plan_step(plan_step),
             lesson_ids=decision_ids(lesson_ids),
         )
+        if prediction is not None and outcome is not None and comparison is not None:
+            as_dict = lambda value: value.to_dict() if hasattr(value, "to_dict") else dict(value)  # noqa: E731
+            exp.prediction, exp.outcome = as_dict(prediction), as_dict(outcome)
+            checked = as_dict(comparison)
+            exp.surprise = float(checked["surprise"])
+            exp.prediction_held = bool(checked["held"])
+            self.calibration.add(exp.prediction["chance"], exp.prediction_held)
 
         self.experiences.append(exp)
         if len(self.experiences) > self.MAX_EXPERIENCES:
             self.experiences = self.experiences[-self.MAX_EXPERIENCES:]
 
         self._experience_count_since_extraction += 1
+        self._experiences_since_early_extraction += 1
 
         # Reinforce / contradict existing lessons with new experience
         self.reinforce_or_contradict_lessons(exp)
 
-        # Extract new lessons periodically
-        if self._experience_count_since_extraction >= self.LESSON_EXTRACTION_INTERVAL:
+        # Extract new lessons periodically; a strong surprise brings the
+        # extraction forward (bounded by SURPRISE_EXTRACTION_COOLDOWN).
+        due = self._experience_count_since_extraction >= self.LESSON_EXTRACTION_INTERVAL
+        early = (not due and exp.surprise is not None and exp.surprise >= STRONG_SURPRISE
+                 and self._experiences_since_early_extraction >= self.SURPRISE_EXTRACTION_COOLDOWN)
+        if due or early:
+            if early:
+                self.early_extractions += 1
+                self._experiences_since_early_extraction = 0
             self._experience_count_since_extraction = 0
             recent = self.experiences[-self.LESSON_EXTRACTION_INTERVAL:]
             self.extract_lessons(recent)
@@ -244,6 +304,9 @@ class LearningSystem:
             f"Needs Δ: {e.needs_delta} | Emotions Δ: {e.emotions_delta} | "
             f"Satisfaction: {e.overall_satisfaction_before:.1f}→{e.overall_satisfaction_after:.1f} | "
             f"Context: {e.world_context}"
+            # A surprising outcome shows what she expected against what she got.
+            + (f" | {e.expectation_line()}"
+               if getattr(e, "surprise", None) is not None and e.surprise >= NOTABLE_SURPRISE else "")
             for e in recent
         )
 
@@ -310,8 +373,15 @@ class LearningSystem:
         usable ids (absent, or naming no lesson there is), a lesson is
         concerned when its recommended action and the action's text contain
         each other.
+
+        With a checked prediction, an applied lesson is reinforced when the
+        prediction held and contradicted when it failed. Only without one is
+        the change in satisfaction the judge.
         """
         sat_delta = experience.overall_satisfaction_after - experience.overall_satisfaction_before
+        held = getattr(experience, "prediction_held", None)
+        rule = "satisfaction" if held is None else "prediction"
+        good = sat_delta >= 0 if held is None else held
         action_lower = experience.action_taken.lower()
         ids = getattr(experience, "lesson_ids", None)
         named = set(ids) if ids is not None else None
@@ -328,10 +398,12 @@ class LearningSystem:
                 rec_lower = lesson.recommended_action.lower()
                 applied = bool(rec_lower) and (rec_lower in action_lower or action_lower in rec_lower)
             if applied:
-                if sat_delta >= 0:
+                if good:
                     lesson.reinforce()
+                    self.lesson_updates[f"{rule}_reinforced"] += 1
                 else:
                     lesson.contradict()
+                    self.lesson_updates[f"{rule}_contradicted"] += 1
 
     # -- formatting for prompts ---------------------------------------------
 
@@ -360,6 +432,10 @@ class LearningSystem:
             )
         return "\n".join(lines)
 
+    def format_calibration_for_prompt(self) -> str:
+        """One line on how her predictions have turned out."""
+        return self.calibration.format_for_prompt()
+
     # -- decay --------------------------------------------------------------
 
     def decay_all_lessons(self, hours: float):
@@ -387,6 +463,8 @@ class LearningSystem:
             "experiences": [e.to_dict() for e in self.experiences],
             "lessons": [l.to_dict() for l in self.lessons],
             "experience_count_since_extraction": self._experience_count_since_extraction,
+            "experiences_since_early_extraction": self._experiences_since_early_extraction,
+            "calibration": self.calibration.to_dict(),
         }
 
     @classmethod
@@ -397,4 +475,7 @@ class LearningSystem:
         for lesson in system.lessons:
             system._ensure_unique_id(lesson)
         system._experience_count_since_extraction = data.get("experience_count_since_extraction", 0)
+        system._experiences_since_early_extraction = data.get(
+            "experiences_since_early_extraction", cls.SURPRISE_EXTRACTION_COOLDOWN)
+        system.calibration = Calibration.from_dict(data.get("calibration"))
         return system
