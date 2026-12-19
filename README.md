@@ -133,8 +133,16 @@ Needs decay over time and drive action selection — Jenbina prioritizes what sh
 
 Going without has real consequences. Once food, drink, sleep or shelter has been critical for more than two hours, her health drains faster the longer it lasts, and slowly comes back once nothing is critical; it never falls below a small floor, so she grows very weak but does not die. While her health is critical, her social, esteem and growth needs barely grow, and after two hours with no sleep left at all she collapses into sleep at any hour. Her decisions are told plainly when her body is in trouble, and each consequence appears on her timeline when it begins and ends.
 
-### Hybrid Memory System
-Three databases working together to mirror how human memory works:
+### Memory of Her Own Life
+She remembers her own days. Every moment she lives is already on her timeline; her memory reads those life events back as short first-person episodes (what she did, where, what came of it, what she held back from, her moods, goals, plans, body and sleep), each with an importance drawn from what happened: a large change in how she felt, an action she held back from, a goal reached, a first visit to a place, a talk in her world.
+
+- **When she decides** — before each decision she recalls the five episodes that best fit the moment (her place, the time of day, her lowest needs, her goals and plan), ranked by recency, importance and relevance, plus her last day summaries. Recall is plain Python over her recent life events: no LLM call and a few milliseconds per beat.
+- **When she talks** — a chat reply is given her last days and the three moments the message calls up.
+- **When she sleeps** — falling asleep, she looks back on the day with one LLM call: a few sentences, what she learned and the mood of the day. It is kept as that day's summary, appears on her timeline, and what she learned shapes her values. A being kept awake looks back once a day at 04:00.
+- **Only her own life** — every account sees the same Jenbina, so this memory never holds anything from a chat: no message, no name, no dossier or insight. A message is only used to search it. In her Minecraft world she remembers that she talked and with whom, never what a player said.
+
+### Hybrid Memory System (not on the live path)
+`HybridMemorySystem` is an earlier design that is built only in tests; the live being uses the memory above and per-person chat memory. Three databases working together to mirror how human memory works:
 
 - **ChromaDB** — Vector database for semantic/contextual memory. Stores conversations as embeddings and retrieves relevant context via similarity search.
 - **Neo4j** — Graph database tracking relationships between people, locations, and events. Knows who Jenbina has met, where she's been, and how interactions connect.
@@ -208,7 +216,7 @@ jenbina/
 │   ├── timeline/             # The log of her life events
 │   ├── person/               # Persona representation & state
 │   ├── needs/                # Maslow's hierarchy implementation
-│   ├── memory/               # Hybrid memory (Chroma + Neo4j + SQLite)
+│   ├── memory/               # Her autobiographical memory; chat memory; hybrid memory (tests only)
 │   ├── working_memory/       # Short-term context
 │   ├── cognition/            # Meta-cognition, decisions, safety checks
 │   ├── environment/          # The Palo Alto world: locations, weather, events
@@ -350,7 +358,6 @@ The concept draws from electronic Tamagotchi toys of the 1990s — but instead o
 
 ## Future Directions
 
-- Autobiographical memory of her own life, and memory consolidation during sleep
 - More beings like her in her world, and things to do together with the ones who live there
 - Integrating multiple LLMs with different specializations into a unified system
 - Dynamic learning system that adds new actions and needs over time

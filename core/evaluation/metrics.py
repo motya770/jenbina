@@ -130,6 +130,22 @@ def movement_metrics(records: Sequence[BeatRecord], start: str = "Jenbina's Hous
     return {"places_visited": len(set(places)), "places": sorted(set(places))}
 
 
+def memory_metrics(records: Sequence[BeatRecord]) -> dict:
+    """Her memory of her own life: what it holds, what it gave her decisions,
+    and the days she looked back on."""
+    beats = [r for r in records if r.kind == "beat"]
+    recalled = [r.recalled for r in beats]
+    days = [r.day_summary for r in records if r.day_summary]
+    return {
+        "episodes_available": records[-1].episodes_available if records else 0,
+        "day_summaries_written": len(days),
+        "summary_days": days,
+        "recall_share": round(sum(1 for n in recalled if n > 0) / len(recalled), 3) if recalled else 0.0,
+        "recalled_per_beat_mean": round(mean(recalled), 2) if recalled else 0.0,
+        "look_back_calls": sum(r.look_back_calls for r in records),
+    }
+
+
 @dataclass
 class ReplayMetrics:
     steps: int
@@ -141,6 +157,7 @@ class ReplayMetrics:
     goals_and_plans: dict = field(default_factory=dict)
     robustness: dict = field(default_factory=dict)
     movement: dict = field(default_factory=dict)
+    memory: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -157,6 +174,7 @@ def compute_metrics(records: Sequence[BeatRecord]) -> ReplayMetrics:
         goals_and_plans=goal_and_plan_metrics(records),
         robustness=robustness_metrics(records),
         movement=movement_metrics(records),
+        memory=memory_metrics(records),
     )
 
 

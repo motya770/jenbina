@@ -16,7 +16,13 @@ Time is passed explicitly, never read from the wall clock:
   makes without arguments decays her needs, emotions, lessons and goals by
   the simulated interval;
 * the global ``random`` module (used by need decay and her inner voice) is
-  seeded with the replay seed and restored afterwards.
+  seeded with the replay seed and restored afterwards;
+* her life events are stamped with the simulated time, so her memory of her
+  own life (``core/memory/autobiography.py``) recalls and summarises by it.
+
+Falling asleep is followed by the host's look back on the day
+(``JenbinaHost._look_back_if_asked``); with ``sleep=False`` she looks back
+once per day at the day boundary, as a host kept awake does.
 """
 
 from __future__ import annotations
@@ -32,6 +38,9 @@ from core.cognition.meta_cognition import MetaCognitiveSystem
 from core.heartbeat.being import build_person
 from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAKE, RhythmConfig, Situation, decide,
+)
+from core.memory.autobiography import (
+    Autobiography, MemoryDayBook, day_start, episode_from_event, life_day, look_back, make_day_review,
 )
 from core.person.person import Person
 from core.simulation_runner import BeatFailed, run_single_iteration_headless
@@ -71,6 +80,13 @@ class BeatRecord:
     goals: dict[str, int] = field(default_factory=dict)
     plans: dict[str, int] = field(default_factory=dict)
     active_lessons: int = 0
+    # Her memory: episodes recalled before deciding (beats), episodes her life
+    # events amount to so far, the day she looked back on in this step (ISO
+    # date, "" for none) and the LLM calls that took (not counted in llm_calls).
+    recalled: int = 0
+    episodes_available: int = 0
+    day_summary: str = ""
+    look_back_calls: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -83,10 +99,26 @@ class Replay:
     start: str
     records: list[BeatRecord]
     person: Any = None
+    # Seconds each beat spent recalling (wall-clock time, so not in records).
+    recall_seconds: list = field(default_factory=list)
+    memory: Any = None
 
     def to_dict(self) -> dict:
         return {"seed": self.seed, "minutes_per_beat": self.minutes_per_beat, "start": self.start,
                 "records": [record.to_dict() for record in self.records]}
+
+
+class SimEventLog(EventLog):
+    """An in-memory event log that stamps each event with the simulated time."""
+
+    def __init__(self, clock: Callable[[], datetime]):
+        super().__init__()
+        self.clock = clock
+
+    def record(self, event):
+        if event is not None:
+            event.created_at = self.clock()
+        return super().record(event)
 
 
 class SimClock:
@@ -163,23 +195,39 @@ def replay(
     saved_random = random.getstate()
     random.seed(seed)
     records: list[BeatRecord] = []
+    recall_seconds: list[float] = []
+    memory = None
     try:
         with redirect_stdout(io.StringIO()) if quiet else nullcontext():
             person = new_being(llm, start)
             bind_decay_to(person, clock)
             meta = MetaCognitiveSystem(llm)
             situation = Situation.fresh(start)
-            event_log = EventLog()
+            event_log = SimEventLog(clock)
+            memory = Autobiography(event_log, MemoryDayBook(), clock=clock)
+            person.autobiography = memory
             debug: list = []
             make_world = world_state_factory(clock, seed)
+            episodes = 0
+            boundary_tried = None
             for step in range(beats):
                 now = clock()
                 calls_before = _call_counts(llm)
                 events_before = len(event_log.recent(10 ** 9))
                 record = BeatRecord(step=step, at=now.isoformat(), kind="wait")
+                look_back_asked = None
+                if not config.sleep_enabled:
+                    # JenbinaHost._ask_look_back_at_day_boundary
+                    yesterday = life_day(day_start(life_day(now)) - timedelta(seconds=1))
+                    if boundary_tried != yesterday:
+                        boundary_tried = yesterday
+                        look_back_asked = (yesterday, day_start(life_day(now)))
                 kind = decide(situation, now, config).kind
                 if kind == BEAT:
-                    _beat(person, llm, meta, situation, config, event_log, debug, make_world, now, record)
+                    _beat(person, llm, meta, situation, config, event_log, debug, make_world, now, record,
+                          clock, recall_seconds)
+                    if record.fell_asleep:
+                        look_back_asked = (life_day(now), now)
                 elif kind == SLEEP_TICK:
                     _sleep_tick(person, situation, config, now)
                     record.kind = "sleep"
@@ -189,6 +237,7 @@ def replay(
                     record.kind = "sleep"
                 elif kind == FALL_ASLEEP:
                     _fall_asleep(situation, now)
+                    look_back_asked = (life_day(now), now)
                     record.kind = "sleep"
                 elif situation.phase == ASLEEP:
                     record.kind = "sleep"
@@ -201,13 +250,20 @@ def replay(
                 calls_after = _call_counts(llm)
                 record.llm_calls = {k: calls_after[k] - calls_before.get(k, 0)
                                     for k in calls_after if calls_after[k] - calls_before.get(k, 0)}
-                record.events = [_event_summary(e) for e in event_log.recent(10 ** 9)[events_before:]]
+                if look_back_asked is not None:
+                    # After the step, as the host does once the mind lock is let go.
+                    _look_back(person, llm, memory, event_log, look_back_asked, now, record)
+                    record.look_back_calls = sum(_call_counts(llm).values()) - sum(calls_after.values())
+                new_events = event_log.recent(10 ** 9)[events_before:]
+                episodes += sum(1 for e in new_events if episode_from_event(e) is not None)
+                record.episodes_available = episodes
+                record.events = [_event_summary(e) for e in new_events]
                 record.goals, record.plans, record.active_lessons = _counts(person)
                 records.append(record)
                 clock.advance(interval)
     finally:
         random.setstate(saved_random)
-    return Replay(seed, minutes_per_beat, start.isoformat(), records, person)
+    return Replay(seed, minutes_per_beat, start.isoformat(), records, person, recall_seconds, memory)
 
 
 def _call_counts(llm) -> dict[str, int]:
@@ -216,7 +272,7 @@ def _call_counts(llm) -> dict[str, int]:
 
 
 def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_log, debug,
-          make_world, now: datetime, record: BeatRecord) -> None:
+          make_world, now: datetime, record: BeatRecord, clock=None, recall_seconds=None) -> None:
     """One beat as ``JenbinaHost._beat`` takes it, without storage or a lock."""
     situation.last_beat_at = now
     today = now.date().isoformat()
@@ -226,7 +282,7 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
     context = {
         "simulation_history": situation.history, "jenbina_location": situation.location,
         "debug_iterations": debug, "event_log": event_log, "sleep_config": config,
-        "world_state_factory": make_world,
+        "world_state_factory": make_world, "clock": clock,
     }
     record.kind = "beat"
     try:
@@ -246,6 +302,9 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
     record.matched_action = result["matched_action"]
     record.held_back = bool(result["held_back"])
     record.fell_asleep = bool(result["fell_asleep"])
+    record.recalled = int(result.get("recalled_episodes") or 0)
+    if recall_seconds is not None:
+        recall_seconds.append(float(result.get("recall_seconds") or 0.0))
     label_for = getattr(llm, "label_for", None)
     if callable(label_for):
         record.expected_key = label_for(record.chosen_action)
@@ -261,6 +320,24 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
     situation.location = context["jenbina_location"]
     if record.fell_asleep:
         _fall_asleep(situation, now)
+
+
+def _look_back(person, llm, memory, event_log, asked, now: datetime, record: BeatRecord) -> None:
+    """``JenbinaHost._look_back_if_asked``, without a lease or a lock."""
+    day, until = asked
+    try:
+        pending = memory.pending_day(day, until)
+        summary = look_back(pending, llm, now) if pending is not None else None
+    except UnknownPromptError:
+        raise
+    except Exception:  # noqa: BLE001 - the host logs it and summarises the day next time
+        return
+    if summary is None or not memory.keep(summary):
+        return
+    event_log.record(make_day_review(summary))
+    if getattr(person, "self_narrative", None) is not None and summary.learned:
+        person.self_narrative.integrate_reflection(summary.learned)
+    record.day_summary = summary.day
 
 
 def _fall_asleep(situation: Situation, now: datetime) -> None:

@@ -55,6 +55,7 @@ PROMPT_KINDS: tuple[tuple[str, str], ...] = (
     ("milestone", "Determine if it has been meaningfully achieved"),
     ("plan", "create a step-by-step plan to achieve a goal"),
     ("replan", "plan hit an obstacle"),
+    ("consolidate", "You are helping Jenbina look back on her day"),
 )
 
 NEED_LEVELS: dict[str, str] = {
@@ -534,3 +535,27 @@ class ScriptedLLM:
 
     def _answer_replan(self, text: str, rng: random.Random) -> dict:
         return self._steps(_section(text, "Original Goal: ", "\n"), rng)
+
+    # -- looking back on a day ---------------------------------------------
+
+    def _answer_consolidate(self, text: str, rng: random.Random) -> dict:
+        """A summary built only from the moments the prompt lists."""
+        moments = [line.split(" ", 1)[-1] for line in _bullets(text)]
+        decided = [m for m in moments if m.startswith("I decided to ")]
+        better = [m for m in decided if "felt better" in m]
+        worse = [m for m in decided if "felt worse" in m]
+        places = sorted({m.rsplit("(", 1)[-1].rstrip(")") for m in moments if m.endswith(")")})
+
+        def act(moment: str) -> str:
+            return moment[len("I decided to "):].split(",")[0].split(".")[0].strip()
+
+        summary = [f"Today I did {len(decided)} things, and {len(moments)} moments stayed with me."]
+        if places:
+            summary.append(f"I spent my day around {', '.join(places[:3])}.")
+        if better:
+            summary.append(f"It helped most when I chose to {act(rng.choice(better))}.")
+        if worse:
+            summary.append(f"I felt worse after I chose to {act(rng.choice(worse))}.")
+        learned = [f"{act(m)} leaves me better off" for m in better[:2]] or ["Small steps still count"]
+        return {"summary": " ".join(summary[:4]), "learned": learned[:3],
+                "mood": "content" if len(better) >= len(worse) else "weary"}

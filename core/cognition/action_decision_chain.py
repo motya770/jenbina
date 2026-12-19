@@ -18,7 +18,7 @@ ASSESS_PROMPT = PromptTemplate(
         "overall_satisfaction", "emotional_state", "world_state_info",
         "current_plan_step", "learned_lessons", "current_goals",
         "working_memory", "inner_monologue", "self_narrative",
-        "curiosity_context", "recent_actions", "self_reflection",
+        "curiosity_context", "recent_actions", "self_reflection", "remembered",
     ],
     template="""You are the internal reasoning system of a simulated person.
 Your job in this step is ONLY to assess the current situation — do NOT choose
@@ -62,6 +62,9 @@ Current Goals:
 
 Recent Actions Taken (IMPORTANT — you MUST choose a DIFFERENT action from these):
 {recent_actions}
+
+What I remember (older moments of my own life and my last days):
+{remembered}
 
 Analyze the situation and respond in JSON with:
 - pressing_needs: list of the top 2-3 most urgent needs and a short reason each
@@ -210,6 +213,7 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
         recent_actions: Optional[List[str]] = None,
         self_reflection: Optional[str] = None,
         destinations: Optional[Sequence[str]] = None,
+        remembered: Optional[str] = None,
     ) -> Dict[str, Any]:
         # ==============================================================
         # Gather context (unchanged from original)
@@ -308,6 +312,7 @@ def create_action_decision_chain(llm: BaseLLM) -> callable:
                 curiosity_context=curiosity_context,
                 recent_actions="\n".join(f"- {a}" for a in (recent_actions or [])) or "None yet.",
                 self_reflection=_bounded_reflection(self_reflection),
+                remembered=remembered or "Nothing from before comes to mind yet.",
             ),
         )
         print(f"    [CoT 1/3] Assessment complete: {len(assessment.get('pressing_needs', []))} pressing needs identified")
