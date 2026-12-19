@@ -64,6 +64,9 @@ class Person:
     last_visit_time: Optional[datetime] = None
     conversations: Dict[str, Conversation] = field(default_factory=dict)
     last_decay_at: Optional[datetime] = None
+    # Her memory of her own life (core/memory/autobiography.py), attached by
+    # her host; it reads the life-event store and is never serialised here.
+    autobiography: Any = None
 
     def __post_init__(self):
         if self.maslow_needs is None:

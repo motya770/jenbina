@@ -100,6 +100,18 @@ class BeingStore:
                     user_id INTEGER PRIMARY KEY,
                     person_key TEXT UNIQUE NOT NULL
                 );
+
+                -- What she made of each day (core/memory/autobiography.py).
+                -- Her episodes are read from being_events, never copied.
+                CREATE TABLE IF NOT EXISTS being_days (
+                    day TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL,
+                    learned_json TEXT,
+                    mood TEXT,
+                    episodes INTEGER NOT NULL DEFAULT 0,
+                    through_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -194,6 +206,77 @@ class BeingStore:
                   row["created_at"].isoformat()) for row in rows],
             )
         return len(rows)
+
+    def first_arrivals(self) -> dict[str, datetime]:
+        """``{place: when she first arrived there}`` over all her moves."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """SELECT json_extract(detail_json, '$.to') AS place, MIN(created_at) AS first_at
+                   FROM being_events WHERE kind = 'move' AND detail_json IS NOT NULL
+                   GROUP BY place"""
+            ).fetchall()
+        arrivals = {}
+        for row in rows:
+            try:
+                if row["place"]:
+                    arrivals[str(row["place"])] = datetime.fromisoformat(row["first_at"])
+            except (TypeError, ValueError):
+                continue
+        return arrivals
+
+    def save_day_summary(self, summary, owner: str | None = None) -> bool:
+        """Keep one day's summary once; only for the lease holder when an
+        owner is supplied. False when the day already has one or the lease
+        belongs to someone else."""
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if owner is not None:
+                lease = conn.execute("SELECT owner FROM being_lease WHERE id = 1").fetchone()
+                if lease is None or lease["owner"] != owner:
+                    return False
+            cursor = conn.execute(
+                """INSERT INTO being_days (day, summary, learned_json, mood, episodes, through_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(day) DO NOTHING""",
+                (summary.day, summary.summary, json.dumps(list(summary.learned or [])),
+                 summary.mood or "", int(summary.episodes or 0),
+                 (summary.through_at or datetime.now()).isoformat(),
+                 (summary.created_at or datetime.now()).isoformat()),
+            )
+            return cursor.rowcount == 1
+
+    def get_day_summaries(self, limit: int = 7) -> list:
+        """The latest ``limit`` day summaries, oldest first."""
+        from core.memory.autobiography import DaySummary
+
+        with self._connection() as conn:
+            rows = conn.execute(
+                """SELECT day, summary, learned_json, mood, episodes, through_at, created_at
+                   FROM being_days ORDER BY day DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        summaries = []
+        for row in reversed(rows):
+            try:
+                learned = json.loads(row["learned_json"]) if row["learned_json"] else []
+            except (TypeError, ValueError):
+                learned = []
+            try:
+                through_at = datetime.fromisoformat(row["through_at"])
+                created_at = datetime.fromisoformat(row["created_at"])
+            except (TypeError, ValueError):
+                continue
+            summaries.append(DaySummary(
+                day=row["day"], summary=row["summary"],
+                learned=[str(item) for item in learned] if isinstance(learned, list) else [],
+                mood=row["mood"] or "", episodes=row["episodes"] or 0,
+                through_at=through_at, created_at=created_at,
+            ))
+        return summaries
+
+    def has_day_summary(self, day: str) -> bool:
+        with self._connection() as conn:
+            return conn.execute("SELECT 1 FROM being_days WHERE day = ?", (day,)).fetchone() is not None
 
     def acquire_lease(self, owner: str, now: datetime, stale_after: timedelta) -> Lease:
         """Check and claim ownership while holding SQLite's writer lock."""

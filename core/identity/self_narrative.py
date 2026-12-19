@@ -97,6 +97,16 @@ class SelfNarrativeSystem:
         self._refresh_self_concept()
         self._refresh_life_story()
 
+    def integrate_reflection(self, learned: List[str]):
+        """What she learned looking back on a day nudges her values, as a
+        lesson does (``_update_values_from_lessons``)."""
+        lessons = [{"description": str(item), "category": "", "confidence": 0.5}
+                   for item in (learned or []) if str(item).strip()]
+        if not lessons:
+            return
+        self._update_values_from_lessons(lessons)
+        self._refresh_self_concept()
+
     def format_for_prompt(self) -> str:
         top_values = self.get_top_values(3)
         values_text = ", ".join(f"{k} ({v:.2f})" for k, v in top_values) or "none"
