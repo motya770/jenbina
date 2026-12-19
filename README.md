@@ -236,6 +236,7 @@ jenbina/
 ├── jenbina_memory/           # Persistent data directory (gitignored)
 ├── run_app.py                # Launcher for the app
 ├── run_heartbeat.py          # Host her without a UI
+├── run_eval.py               # Measure her behaviour (no API key needed)
 ├── requirements.txt
 ├── .env.example              # Template for settings and keys
 ├── INSTALL.md                # Detailed installation guide
@@ -262,6 +263,15 @@ Her heart beats for as long as the app is running. For detailed setup instructio
 ```bash
 python run_heartbeat.py          # keep her heart running
 python run_heartbeat.py --once   # take one beat and exit
+```
+
+### Measuring her behaviour
+
+`run_eval.py` scores how her chosen actions are credited on labelled sentences and replays a day of her life with a scripted LLM, printing metrics to compare before and after a change. `--live` uses the real LLMs and costs real API calls.
+
+```bash
+python run_eval.py                       # one day, seed 0
+python run_eval.py --seeds 0 1 2 --json eval.json
 ```
 
 ### In Minecraft

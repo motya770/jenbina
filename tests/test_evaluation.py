@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Tests for the behavioural evaluation harness (core/evaluation)."""
+
+import json
+import os
+import sys
+import unittest
+from collections import Counter
+from datetime import datetime
+from unittest.mock import MagicMock
+
+sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+
+from langchain.schema import HumanMessage
+
+from core.environment.location_system import PaloAltoLocationSystem
+from core.evaluation import (
+    ACTION_CASES, BeatRecord, ScriptedLLM, UnknownPromptError, average, compute_metrics,
+    format_table, replay, score, score_current,
+)
+from core.evaluation.action_cases import ACTION_KEYS, LabelledAction
+from core.evaluation.metrics import longest_run
+from core.evaluation.replay import DEFAULT_START, SimClock, bind_decay_to, new_being
+from core.evaluation.scripted_llm import classify, suits_time
+from core.evaluation.world import simulated_world_state, world_state_factory
+from core.needs.maslow_decision_chain import create_maslow_action_executor
+from core.needs.maslow_needs import MaslowNeedsSystem
+
+# The keyword matcher's measured accuracy on ACTION_CASES: a regression guard.
+KEY_BASELINE = (62, 105)
+DESTINATION_BASELINE = (97, 105)
+
+
+class TestActionCases(unittest.TestCase):
+    def test_enough_cases_cover_every_key_twice(self):
+        self.assertGreaterEqual(len(ACTION_CASES), 80)
+        counts = Counter(case.key for case in ACTION_CASES)
+        for key in ACTION_KEYS:
+            self.assertGreaterEqual(counts[key], 2, key)
+        self.assertGreater(counts[None], 0)
+        self.assertEqual(len({case.text for case in ACTION_CASES}), len(ACTION_CASES))
+
+    def test_labels_are_executor_keys_and_real_places(self):
+        execute = create_maslow_action_executor(MaslowNeedsSystem())
+        for key in ACTION_KEYS:
+            self.assertTrue(execute(key)["satisfied_needs"], key)
+        self.assertEqual(execute("not_a_key")["satisfied_needs"], {})
+        places = set(PaloAltoLocationSystem().locations)
+        for case in ACTION_CASES:
+            self.assertIn(case.key, set(ACTION_KEYS) | {None}, case.text)
+            self.assertIn(case.destination, places | {None}, case.text)
+
+    def test_known_mistakes_are_labelled(self):
+        labels = {case.text: case.key for case in ACTION_CASES}
+        self.assertEqual(labels["Read a book at home"], "learn_new_things")
+        self.assertEqual(labels["Visit the Computer History Museum"], "learn_new_things")
+        self.assertEqual(labels["Call it a night"], "sleep")
+        self.assertEqual(labels["Walk to Coupa Cafe and work on my goals"], "work_on_goals")
+        self.assertIn("Write in my journal at the kitchen table", labels)
+
+
+class TestScorer(unittest.TestCase):
+    CASES = (
+        LabelledAction("Eat soup", "eat", None),
+        LabelledAction("Drink tea at Coupa Cafe", "drink", "Coupa Cafe"),
+        LabelledAction("Stare at the wall", None, None),
+    )
+
+    def test_accuracy_confusion_and_misses(self):
+        result = score(lambda text: "eat", "key", self.CASES)
+        self.assertEqual((result.correct, result.total), (1, 3))
+        self.assertAlmostEqual(result.accuracy, 1 / 3)
+        self.assertEqual(result.confusion["drink"], {"total": 1, "correct": 0, "got": {"eat": 1}})
+        self.assertEqual(result.confusion["None"]["got"], {"eat": 1})
+        self.assertEqual([(m.text, m.expected, m.got) for m in result.misses],
+                         [("Drink tea at Coupa Cafe", "drink", "eat"), ("Stare at the wall", None, "eat")])
+        self.assertEqual(json.loads(json.dumps(result.to_dict()))["accuracy"], 0.3333)
+
+    def test_a_decision_resolver_and_a_crashing_one(self):
+        seen = []
+
+        def from_decision(decision):
+            seen.append(decision)
+            return "Coupa Cafe" if "Coupa" in decision["chosen_action"] else None
+
+        result = score(from_decision, "destination", self.CASES, takes="decision")
+        self.assertEqual(result.correct, 3)
+        self.assertEqual(seen[0], {"chosen_action": "Eat soup"})
+
+        def broken(text):
+            raise RuntimeError("bad")
+
+        self.assertEqual(score(broken, "key", self.CASES).correct, 1)   # None is right once
+        with self.assertRaises(ValueError):
+            score(lambda text: None, "place", self.CASES)
+
+    def test_the_current_heuristics_do_not_get_worse(self):
+        keys, places = score_current()
+        self.assertEqual(keys.total, len(ACTION_CASES))
+        self.assertGreaterEqual(keys.accuracy, KEY_BASELINE[0] / KEY_BASELINE[1])
+        self.assertGreaterEqual(places.accuracy, DESTINATION_BASELINE[0] / DESTINATION_BASELINE[1])
+        missed = {miss.text for miss in keys.misses}
+        self.assertIn("Read a book at home", missed)   # a known mistake, measured
+
+
+class TestScriptedLLM(unittest.TestCase):
+    def test_an_unknown_prompt_fails_loudly_and_is_kept(self):
+        llm = ScriptedLLM()
+        prompt = "Summarise this document for me. " + "x" * 400
+        with self.assertRaises(UnknownPromptError) as raised:
+            llm.invoke(prompt)
+        self.assertIn(repr(prompt[:200]), str(raised.exception))
+        self.assertNotIn("x" * 201, str(raised.exception))
+        self.assertEqual(llm.unknown, [prompt[:200]])
+
+    def test_every_prompt_of_the_beat_is_recognised(self):
+        from core.cognition import action_decision_chain as decision, inner_monologue as voice
+        from core.emotions.emotion_analysis_chain import EMOTION_ANALYSIS_PROMPT
+        from core.goals.goal_system import GOAL_GENERATION_PROMPT, MILESTONE_CHECK_PROMPT
+        from core.learning.learning_system import LESSON_EXTRACTION_PROMPT
+        from core.planning.planning_system import PLAN_GENERATION_PROMPT, REPLAN_PROMPT
+        expected = {
+            "assess": decision.ASSESS_PROMPT, "deliberate": decision.DELIBERATE_PROMPT,
+            "decide": decision.DECIDE_PROMPT, "emotion": EMOTION_ANALYSIS_PROMPT,
+            "goals": GOAL_GENERATION_PROMPT, "milestone": MILESTONE_CHECK_PROMPT,
+            "lessons": LESSON_EXTRACTION_PROMPT, "plan": PLAN_GENERATION_PROMPT, "replan": REPLAN_PROMPT,
+        }
+        for kind, template in expected.items():
+            self.assertEqual(classify(template.template), kind)
+        for template in (voice.DELIBERATION_PROMPT, voice.RUMINATION_PROMPT, voice.WORRY_PROMPT,
+                         voice.DAYDREAM_PROMPT):
+            self.assertEqual(classify(template.template), "monologue")
+
+    def test_messages_are_accepted_and_answers_are_json(self):
+        llm = ScriptedLLM(seed=3)
+        reply = llm.invoke([HumanMessage(content="You are analyzing how a situation affects someone's emotions.")])
+        self.assertIsInstance(json.loads(reply.content), dict)
+        self.assertEqual(llm.call_counts(), {"emotion": 1})
+
+    def test_actions_fit_the_time_of_day(self):
+        self.assertFalse(suits_time("Have breakfast at Coupa Cafe", "evening"))
+        self.assertFalse(suits_time("Go to bed", "morning"))
+        self.assertTrue(suits_time("Go to bed", "night"))
+
+
+class TestWorld(unittest.TestCase):
+    def test_world_follows_the_given_time_not_the_wall_clock(self):
+        night = simulated_world_state("Coupa Cafe", datetime(2026, 11, 16, 23, 0))
+        self.assertEqual(night.time_data.time_of_day, "night")
+        self.assertEqual(night.current_location_info.name, "Coupa Cafe")
+        morning = simulated_world_state("Nowhere", datetime(2026, 11, 16, 8, 0))
+        self.assertEqual(morning.time_data.time_of_day, "morning")
+        self.assertEqual(morning.current_location_info.name, "Jenbina's House")
+
+    def test_the_beat_uses_a_world_factory_from_its_context(self):
+        from core.cognition.meta_cognition import MetaCognitiveSystem
+        from core.simulation_runner import run_single_iteration_headless
+        from core.timeline import EventLog
+        llm, clock = ScriptedLLM(), SimClock(datetime(2026, 11, 16, 23, 0))
+        person = new_being(llm, clock())
+        bind_decay_to(person, clock)
+        factory = MagicMock(side_effect=world_state_factory(clock))
+        context = {"simulation_history": [], "jenbina_location": "Jenbina's House", "debug_iterations": [],
+                   "event_log": EventLog(), "world_state_factory": factory}
+        result = run_single_iteration_headless(person, llm, MetaCognitiveSystem(llm), 0, context)
+        factory.assert_called_once_with(person_location="Jenbina's House")
+        self.assertEqual(result["world_summary"]["time"]["time_of_day"], "night")
+
+
+class TestReplay(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.first = replay(12, seed=0)
+        cls.again = replay(12, seed=0)
+        cls.other = replay(12, seed=1)
+
+    def test_a_seed_gives_the_same_life(self):
+        self.assertEqual(self.first.to_dict(), self.again.to_dict())
+
+    def test_seeds_give_different_lives(self):
+        actions = lambda r: [rec.chosen_action for rec in r.records]   # noqa: E731
+        self.assertNotEqual(actions(self.first), actions(self.other))
+
+    def test_records_of_a_morning(self):
+        records = self.first.records
+        self.assertEqual(len(records), 12)
+        self.assertEqual(records[0].at, DEFAULT_START.isoformat())
+        self.assertEqual(records[1].at, "2026-11-16T07:15:00")
+        self.assertTrue(all(r.kind == "beat" and r.chosen_action for r in records))
+        self.assertTrue(all(sum(r.llm_calls.values()) >= 8 for r in records))
+        self.assertEqual(records[0].llm_calls["world"], 1)
+
+    def test_needs_decay_with_simulated_time(self):
+        quiet = replay(3, seed=0, minutes_per_beat=60)
+        hunger = [r.needs["hunger"] for r in quiet.records]
+        person = quiet.person
+        self.assertEqual(person.last_decay_at, datetime(2026, 11, 16, 9, 0))
+        self.assertTrue(any(later < earlier for earlier, later in zip(hunger, hunger[1:]))
+                        or min(hunger) < 100)
+
+    def test_metrics_of_a_replay(self):
+        metrics = compute_metrics(self.first.records).to_dict()
+        self.assertEqual(metrics["beats"], 12)
+        self.assertEqual(metrics["robustness"]["failed_beats"], 0)
+        self.assertGreater(metrics["robustness"]["llm_calls_per_beat_mean"], 0)
+        self.assertIn("steps", format_table(metrics))
+
+
+def record(step, kind="beat", action=None, matched=None, **extra):
+    return BeatRecord(step=step, at=f"T{step}", kind=kind, chosen_action=action, matched_action=matched, **extra)
+
+
+class TestMetricFunctions(unittest.TestCase):
+    def test_actions(self):
+        records = [
+            record(0, action="Eat soup", matched="eat", expected_key="eat"),
+            record(1, action="Eat soup", matched="eat", expected_key="eat"),
+            record(2, action="Read", matched="learn_new_things", expected_key="be_creative"),
+            record(3, action="Rob a bank", held_back=True),
+            record(4, kind="sleep"),
+            record(5, action="Stare", matched=None, expected_key=None),
+            record(6, kind="failed"),
+        ]
+        actions = compute_metrics(records).actions
+        self.assertEqual(actions["actions"], 5)
+        self.assertEqual(actions["distinct_actions"], 4)
+        self.assertEqual(actions["longest_same_action_run"], 2)
+        self.assertEqual(actions["credited_share"], 0.75)          # 3 of 4 done, held back excluded
+        self.assertEqual(actions["credited_keys"], {"eat": 2, "learn_new_things": 1})
+        self.assertEqual(actions["crediting_agreement"], 0.667)    # 2 of 3 labelled
+
+    def test_needs(self):
+        records = [
+            record(0, satisfaction=80.0, needs={"hunger": 50.0, "love": 60.0, "purpose": 10.0}),
+            record(1, kind="sleep", satisfaction=60.0, needs={"hunger": 20.0, "love": 70.0, "purpose": 30.0}),
+            record(2, satisfaction=70.0, needs={"hunger": 21.0, "love": 40.0, "purpose": 30.0}),
+        ]
+        needs = compute_metrics(records).needs
+        self.assertEqual((needs["satisfaction_first"], needs["satisfaction_min"],
+                          needs["satisfaction_mean"], needs["satisfaction_last"]), (80.0, 60.0, 70.0, 70.0))
+        self.assertEqual(needs["critical_physiological_steps"], 1)
+        self.assertEqual(needs["lowest_by_level"],
+                         {"PHYSIOLOGICAL": 20.0, "SELF_ACTUALIZATION": 10.0, "SOCIAL": 40.0})
+
+    def test_goals_plans_robustness_and_movement(self):
+        records = [
+            record(0, action="a", events=[{"kind": "goal", "event": "created"}, {"kind": "goal", "event": "created"},
+                                          {"kind": "plan", "event": "overridden"}],
+                   llm_calls={"world": 1, "decide": 1}, location="Coupa Cafe"),
+            record(1, action="b", held_back=True, llm_calls={"world": 1, "decide": 1, "goals": 2},
+                   events=[{"kind": "goal", "event": "advanced"}, {"kind": "plan", "event": "step_completed"},
+                           {"kind": "plan", "event": "completed"}, {"kind": "move"}], location="Coupa Cafe"),
+            record(2, kind="failed", llm_calls={"world": 1}, location="Coupa Cafe",
+                   goals={"abandoned": 1}, plans={"total": 4, "failed": 1}, active_lessons=3),
+        ]
+        metrics = compute_metrics(records)
+        self.assertEqual(metrics.goals_and_plans, {
+            "goals_generated": 2, "goals_advanced": 1, "goals_completed": 0, "goals_abandoned": 1,
+            "plans_created": 4, "plan_steps_completed": 1, "plan_steps_overridden": 1, "replans": 0,
+            "plans_finished": 1, "plans_failed": 1, "active_lessons_end": 3,
+        })
+        self.assertEqual(metrics.robustness["held_back_beats"], 1)
+        self.assertEqual(metrics.robustness["failed_beats"], 1)
+        self.assertEqual(metrics.robustness["llm_calls_per_beat_mean"], 2.33)
+        self.assertEqual(metrics.robustness["llm_calls_per_beat_max"], 4)
+        self.assertEqual(metrics.robustness["llm_calls_per_beat_by_kind"], {"decide": 0.67, "goals": 0.67, "world": 1.0})
+        self.assertEqual(metrics.movement["places_visited"], 2)
+        self.assertEqual((metrics.steps, metrics.beats, metrics.sleep_steps), (3, 3, 0))
+
+    def test_empty_records_and_helpers(self):
+        metrics = compute_metrics([]).to_dict()
+        self.assertEqual(metrics["actions"]["actions"], 0)
+        self.assertIsNone(metrics["needs"]["satisfaction_mean"])
+        self.assertIsNone(metrics["actions"]["crediting_agreement"])
+        self.assertEqual(longest_run(["a", "b", "b", "b", "a"]), 3)
+        runs = [{"x": 1, "credited_keys": {"eat": 2}}, {"x": 3, "credited_keys": {"drink": 2}, "s": "text"}]
+        self.assertEqual(average(runs), {"x": 2.0, "credited_keys": {"drink": 1.0, "eat": 1.0}})
+
+
+if __name__ == "__main__":
+    unittest.main()

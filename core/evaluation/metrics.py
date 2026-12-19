@@ -1,0 +1,205 @@
+"""Behaviour metrics computed from the records of a replay.
+
+Every function here reads only ``BeatRecord`` values, so the metrics can be
+checked on hand-made records and compared between any two replays.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from statistics import mean
+from typing import Any, Iterable, Optional, Sequence
+
+from .replay import BeatRecord
+from .scripted_llm import NEED_LEVELS
+
+# A physiological need is critical below 20 (MaslowNeed.is_critical); the
+# metric counts a step whose lowest physiological need is at or below it.
+PHYSIOLOGICAL_CRITICAL = 20.0
+ATTEMPTED = ("beat", "failed")
+
+
+def _acted(records: Sequence[BeatRecord]) -> list[BeatRecord]:
+    return [r for r in records if r.kind == "beat" and r.chosen_action]
+
+
+def longest_run(values: Sequence[Any]) -> int:
+    """The longest stretch of equal consecutive values (0 for none)."""
+    best = run = 0
+    previous = object()
+    for value in values:
+        run = run + 1 if value == previous else 1
+        previous = value
+        best = max(best, run)
+    return best
+
+
+def action_metrics(records: Sequence[BeatRecord]) -> dict:
+    acted = _acted(records)
+    actions = [r.chosen_action for r in acted]
+    done = [r for r in acted if not r.held_back]
+    credited = [r for r in done if r.matched_action is not None]
+    return {
+        "actions": len(actions),
+        "distinct_actions": len(set(actions)),
+        "distinct_share": round(len(set(actions)) / len(actions), 3) if actions else 0.0,
+        "longest_same_action_run": longest_run(actions),
+        "credited_share": round(len(credited) / len(done), 3) if done else 0.0,
+        "credited_keys": dict(Counter(r.matched_action for r in credited).most_common()),
+        "crediting_agreement": _agreement(done),
+    }
+
+
+def _agreement(done: Sequence[BeatRecord]) -> Optional[float]:
+    """Share of actions credited with the key their label gives (needs labels).
+
+    Only meaningful when the LLM knows each action's label (the scripted
+    one); ``None`` when no record carries a label.
+    """
+    labelled = [r for r in done if r.expected_key is not None]
+    if not labelled:
+        return None
+    return round(sum(1 for r in labelled if r.matched_action == r.expected_key) / len(labelled), 3)
+
+
+def needs_metrics(records: Sequence[BeatRecord]) -> dict:
+    with_needs = [r for r in records if r.needs]
+    satisfaction = [r.satisfaction for r in with_needs]
+    lowest: dict[str, float] = {}
+    critical = 0
+    for record in with_needs:
+        physiological = [v for n, v in record.needs.items() if NEED_LEVELS.get(n) == "PHYSIOLOGICAL"]
+        if physiological and min(physiological) <= PHYSIOLOGICAL_CRITICAL:
+            critical += 1
+        for name, value in record.needs.items():
+            level = NEED_LEVELS.get(name)
+            if level is not None:
+                lowest[level] = round(min(value, lowest.get(level, value)), 1)
+    return {
+        "satisfaction_first": round(satisfaction[0], 1) if satisfaction else None,
+        "satisfaction_min": round(min(satisfaction), 1) if satisfaction else None,
+        "satisfaction_mean": round(mean(satisfaction), 1) if satisfaction else None,
+        "satisfaction_last": round(satisfaction[-1], 1) if satisfaction else None,
+        "critical_physiological_steps": critical,
+        "lowest_by_level": dict(sorted(lowest.items())),
+    }
+
+
+def _events(records: Iterable[BeatRecord], kind: str) -> Counter:
+    return Counter(e.get("event") for r in records for e in r.events if e.get("kind") == kind)
+
+
+def goal_and_plan_metrics(records: Sequence[BeatRecord]) -> dict:
+    goals, plans = _events(records, "goal"), _events(records, "plan")
+    last = records[-1] if records else None
+    return {
+        "goals_generated": goals["created"],
+        "goals_advanced": goals["advanced"],
+        "goals_completed": goals["completed"],
+        "goals_abandoned": (last.goals or {}).get("abandoned", 0) if last else 0,
+        "plans_created": (last.plans or {}).get("total", 0) if last else 0,
+        "plan_steps_completed": plans["step_completed"],
+        "plan_steps_overridden": plans["overridden"],
+        "replans": plans["replanned"],
+        "plans_finished": plans["completed"],
+        "plans_failed": (last.plans or {}).get("failed", 0) if last else 0,
+        "active_lessons_end": last.active_lessons if last else 0,
+    }
+
+
+def robustness_metrics(records: Sequence[BeatRecord]) -> dict:
+    attempted = [r for r in records if r.kind in ATTEMPTED]
+    totals = [sum(r.llm_calls.values()) for r in attempted]
+    by_kind: Counter = Counter()
+    for record in attempted:
+        by_kind.update(record.llm_calls)
+    return {
+        "held_back_beats": sum(1 for r in records if r.kind == "beat" and r.held_back),
+        "failed_beats": sum(1 for r in records if r.kind == "failed"),
+        "llm_calls_per_beat_mean": round(mean(totals), 2) if totals else 0.0,
+        "llm_calls_per_beat_max": max(totals) if totals else 0,
+        "llm_calls_per_beat_by_kind": {
+            kind: round(count / len(attempted), 2) for kind, count in sorted(by_kind.items())
+        } if attempted else {},
+    }
+
+
+def movement_metrics(records: Sequence[BeatRecord], start: str = "Jenbina's House") -> dict:
+    places = [start] + [r.location for r in records if r.location]
+    return {"places_visited": len(set(places)), "places": sorted(set(places))}
+
+
+@dataclass
+class ReplayMetrics:
+    steps: int
+    beats: int
+    sleep_steps: int
+    wait_steps: int
+    actions: dict = field(default_factory=dict)
+    needs: dict = field(default_factory=dict)
+    goals_and_plans: dict = field(default_factory=dict)
+    robustness: dict = field(default_factory=dict)
+    movement: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def compute_metrics(records: Sequence[BeatRecord]) -> ReplayMetrics:
+    return ReplayMetrics(
+        steps=len(records),
+        beats=sum(1 for r in records if r.kind in ATTEMPTED),
+        sleep_steps=sum(1 for r in records if r.kind == "sleep"),
+        wait_steps=sum(1 for r in records if r.kind == "wait"),
+        actions=action_metrics(records),
+        needs=needs_metrics(records),
+        goals_and_plans=goal_and_plan_metrics(records),
+        robustness=robustness_metrics(records),
+        movement=movement_metrics(records),
+    )
+
+
+def average(dicts: Sequence[dict]) -> dict:
+    """Average numbers key by key, recursively; lists and text are dropped.
+
+    A key missing from some runs averages over the runs that have it, and a
+    count missing from a ``Counter``-like dict (credited keys) counts as 0.
+    """
+    if not dicts:
+        return {}
+    keys = []
+    for d in dicts:
+        keys += [k for k in d if k not in keys]
+    result: dict = {}
+    for key in keys:
+        values = [d[key] for d in dicts if key in d and d[key] is not None]
+        if values and all(isinstance(v, dict) for v in values):
+            if key in ("credited_keys", "llm_calls_per_beat_by_kind"):
+                names = sorted(set().union(*values))
+                values = [{k: d.get(k, 0) for k in names} for d in values]
+            result[key] = average(values)
+        elif values and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+            result[key] = round(sum(values) / len(values), 3)
+    return result
+
+
+def format_table(metrics: dict) -> str:
+    """Two columns, one metric per line; nested dicts are flattened."""
+    rows: list[tuple[str, str]] = []
+
+    def walk(prefix: str, value: Any) -> None:
+        if isinstance(value, dict) and prefix.split(".")[-1] not in (
+                "credited_keys", "lowest_by_level", "llm_calls_per_beat_by_kind"):
+            for key, inner in value.items():
+                walk(f"{prefix}.{key}" if prefix else key, inner)
+        elif isinstance(value, dict):
+            rows.append((prefix, ", ".join(f"{k} {v}" for k, v in value.items()) or "-"))
+        elif isinstance(value, list):
+            rows.append((prefix, ", ".join(map(str, value)) or "-"))
+        else:
+            rows.append((prefix, "-" if value is None else str(value)))
+
+    walk("", metrics)
+    width = max(len(name) for name, _ in rows) if rows else 0
+    return "\n".join(f"{name:<{width}}  {value}" for name, value in rows)
