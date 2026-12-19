@@ -84,8 +84,8 @@ class HeartStatus:
 class _MindLockRelease(BaseCallbackHandler):
     """Lets go of the mind lock while a beat only waits for an LLM.
 
-    A moment of her life is about ten LLM calls and two minutes, nearly all of
-    it waiting on the network. Holding the mind lock through that wait made a
+    A moment of her life is about eight LLM calls and a minute or two, nearly
+    all of it waiting on the network. Holding the mind lock through that wait made a
     chat message queue behind the whole moment. The beat thread now releases
     the lock for the length of each LLM wait and takes it back before it
     touches her state again, so a message is answered in between: she thinks

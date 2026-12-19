@@ -339,6 +339,18 @@ class TestBeats(HostCase):
         self.assertEqual(again.meta_cognitive_system.format_reflection_for_prompt(),
                          "I rushed; slow down next time.")
 
+    def test_a_beat_with_no_usable_decision_counts_as_a_failure(self):
+        from core.simulation_runner import BeatFailed
+
+        def undecided(**kwargs):
+            raise BeatFailed("Her decision had no usable chosen action.")
+
+        self.host.iteration_fn = undecided
+        self.host.tick()
+        self.assertEqual(self.host.situation.consecutive_failures, 1)
+        self.assertEqual(self.host.situation.history, [])
+        self.assertEqual(self.host.situation.beat_index, 0)
+
     def test_no_second_beat_before_the_interval(self):
         self.host.tick()
         self.advance(minutes=14)

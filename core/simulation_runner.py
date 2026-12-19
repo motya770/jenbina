@@ -5,6 +5,7 @@ simulation loop that can be called from a standalone scheduler or test.
 """
 
 from datetime import datetime
+import logging
 import time
 import json
 import re
@@ -53,8 +54,57 @@ _tone_map = {
 }
 
 
+logger = logging.getLogger("jenbina.beat")
+
+
 class BeatAbandoned(RuntimeError):
     """Her host stopped hosting her in the middle of this beat."""
+
+
+class BeatFailed(RuntimeError):
+    """The beat produced nothing she could act on (an unusable decision, or
+    one the world could not match); the host counts it as a failed beat."""
+
+
+def usable_choice(action_response) -> str | None:
+    """The chosen action as text, or ``None`` when the decision has none.
+
+    A reply that could not be parsed comes back as an error dict without a
+    ``chosen_action``; an empty or placeholder choice is no choice either.
+    """
+    if not isinstance(action_response, dict):
+        return None
+    chosen = action_response.get("chosen_action")
+    if not isinstance(chosen, str):
+        return None
+    chosen = chosen.strip()
+    if not chosen or chosen.lower() in ("unknown", "none", "n/a", "?"):
+        return None
+    return chosen
+
+
+def check_before_acting(asimov_check, chosen: str, reasoning: str) -> dict:
+    """The safety verdict on what she is about to do; it fails closed.
+
+    Anything but a dict whose ``compliant`` is exactly ``True`` (an error, an
+    unreadable reply, a missing verdict) means she does not act.
+    """
+    try:
+        verdict = asimov_check(f"{chosen}. Reasoning: {reasoning}" if reasoning else chosen)
+    except Exception as err:
+        logger.warning("The safety check failed; she holds back: %s", err)
+        return {"compliant": False, "explanation": f"The safety check could not be made ({err})."}
+    if not isinstance(verdict, dict) or verdict.get("compliant") is not True:
+        explanation = verdict.get("explanation") if isinstance(verdict, dict) else None
+        return {"compliant": False,
+                "explanation": str(explanation or "The safety check gave no clear verdict.")}
+    return verdict
+
+
+def held_back_outcome(verdict: dict) -> str:
+    """What the timeline shows for an action she did not take."""
+    explanation = str(verdict.get("explanation") or "").strip()
+    return "She held back and did not do it." + (f" {explanation}" if explanation else "")
 
 
 def get_person_dict(person):
@@ -320,7 +370,15 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         Dict with needs_response, world_description, action_decision,
         state_response, person_dict, world_summary, iteration_duration,
         satisfaction_delta, matched_action, fell_asleep, proactive_sent_to,
-        world_outcome (``None`` without a world provider).
+        world_outcome (``None`` without a world provider), safety_check (the
+        verdict taken before acting) and held_back (True when that verdict
+        stopped her: nothing was done and ``matched_action`` is ``None``).
+
+    Raises:
+        BeatFailed: the decision had no usable chosen action, or a real world
+            matched it to nothing it offers. Nothing is recorded or credited.
+        BeatAbandoned: her host stopped hosting her before she acted in a
+            real world.
     """
     event_log = context.get("event_log")
     if event_log is None:
@@ -566,16 +624,39 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         # six would forbid most of them, so only the latest counts as recent.
         recent_actions=recent_actions[-1:] if scene is not None else recent_actions,
     )
-    chosen = action_response.get('chosen_action', '?') if isinstance(action_response, dict) else str(action_response)[:50]
-    print(f"  Action chosen: {chosen}")
-
-    if getattr(person, "curiosity_system", None) is not None and isinstance(action_response, dict):
-        person.curiosity_system.update_after_action(action_response.get("chosen_action", ""))
+    chosen = usable_choice(action_response)
     _print_json("Action Response", action_response)
+    if chosen is None:
+        # An unreadable or empty decision is a failed beat, not an action:
+        # nothing is recorded or credited, and the host counts the failure.
+        raise BeatFailed("Her decision had no usable chosen action.")
+    print(f"  Action chosen: {chosen}")
+    reasoning = str(action_response.get("reasoning", "") or "")
+
+    # ── Safety gate: checked before anything is done ───────────────
+    # An LLM call on this thread, like the decision's: the host lets go of
+    # her mind while it waits. A failed or unreadable check fails closed.
+    asimov_response = check_before_acting(create_asimov_check_system(llm_json_mode), chosen, reasoning)
+    held_back = not asimov_response["compliant"]
+    print(f"  Safety check: {'held back' if held_back else 'compliant'}")
+    _print_json("Asimov Response", asimov_response)
+
+    # What her needs and mood were just before acting: after the last wait
+    # that precedes the action, so a chat answered while she was thinking is
+    # not credited to what she does.
+    needs_at_action = person.get_needs_snapshot()
+    emotions_at_action = person.get_emotions_snapshot()
+    satisfaction_at_action = person.maslow_needs.get_overall_satisfaction()
 
     action_executor = create_maslow_action_executor(person.maslow_needs)
     outcome = None
-    if scene is not None:
+    matched_action = None
+    fell_asleep = False
+    if held_back:
+        action_response["held_back"] = True
+        action_response["outcome"] = held_back_outcome(asimov_response)
+        print(f"  Held back from: {chosen}")
+    elif scene is not None:
         # In a real world she is credited for what happened, not for what she said.
         stage("acting in the world…")
         still_hosting = context.get("still_hosting")
@@ -590,86 +671,91 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             scene, chosen, person, context["world_memory"], waiting=waiting,
             voice=Voice(person, llm_json_mode), keep_going=still_hosting,
         )
-        if isinstance(action_response, dict):
-            action_response["outcome"] = outcome.summary
-            action_response["outcome_ok"] = outcome.ok
-        matched_action = outcome.need_key
         print(f"  World outcome ({'ok' if outcome.ok else 'not ok'}): {outcome.summary}")
+        if outcome.action is None:
+            # The world offers nothing like what she chose, so nothing was
+            # done there: a failed beat, not an action on her timeline.
+            raise BeatFailed(f"Her choice matched nothing the world offers: {chosen}")
+        action_response["outcome"] = outcome.summary
+        action_response["outcome_ok"] = outcome.ok
+        matched_action = outcome.need_key
     else:
         # Apply action effects to needs via keyword matching
         matched_action = match_action_key(chosen)
-    sleep_config = context.get("sleep_config")
-    fell_asleep = sleep_config is not None and should_fall_asleep(
-        matched_action,
-        world_summary.get("time", {}).get("time_of_day", ""),
-        person.maslow_needs.get_need_satisfaction("sleep"),
-        sleep_config,
-    )
-    if fell_asleep:
-        print("  Falling asleep; sleep recovery will follow the clock")
-    elif matched_action:
-        effect_result = action_executor(matched_action)
-        print(f"  Action effect applied: {matched_action} -> satisfied {effect_result.get('satisfied_needs', {})}")
-        if outcome is not None:
-            # Some effects carry a little hunger; in a real world only her body decides that.
-            provider.sync_body(person, outcome.observation or scene.observation)
-    else:
-        print(f"  No need-satisfaction mapping for action: {chosen}")
 
-    # A talk in a real world was already recorded by the world, once, with who it was.
-    talked_in_world = (outcome is not None and outcome.action is not None
-                       and outcome.action.name == "talk")
-    if (matched_action in _SOCIAL_ACTION_KEYS and not talked_in_world
-            and getattr(person, "social_interaction_tracker", None) is not None):
-        dominant = person.emotion_system.get_dominant_emotions(1)
-        emotion = dominant[0]["name"].lower() if dominant else "neutral"
-        person.social_interaction_tracker.record_social_action(
-            action_description=chosen,
-            emotional_tone=_tone_map.get(emotion, "neutral"),
+    if not held_back:
+        if getattr(person, "curiosity_system", None) is not None:
+            person.curiosity_system.update_after_action(chosen)
+        sleep_config = context.get("sleep_config")
+        fell_asleep = sleep_config is not None and should_fall_asleep(
+            matched_action,
+            world_summary.get("time", {}).get("time_of_day", ""),
+            person.maslow_needs.get_need_satisfaction("sleep"),
+            sleep_config,
         )
+        if fell_asleep:
+            print("  Falling asleep; sleep recovery will follow the clock")
+        elif matched_action:
+            effect_result = action_executor(matched_action)
+            print(f"  Action effect applied: {matched_action} -> satisfied {effect_result.get('satisfied_needs', {})}")
+            if outcome is not None:
+                # Some effects carry a little hunger; in a real world only her body decides that.
+                provider.sync_body(person, outcome.observation or scene.observation)
+        else:
+            print(f"  No need-satisfaction mapping for action: {chosen}")
 
-    # Detect location change
-    new_location = outcome.place if outcome is not None else _detect_location_from_action(chosen)
-    if new_location:
-        old_location = context.get("jenbina_location", "Jenbina's House")
-        if new_location != old_location:
-            context["jenbina_location"] = new_location
-            print(f"  Location changed: {old_location} -> {new_location}")
-            record_move(event_log, old_location, new_location)
+        # A talk in a real world was already recorded by the world, once, with who it was.
+        talked_in_world = (outcome is not None and outcome.action is not None
+                           and outcome.action.name == "talk")
+        if (matched_action in _SOCIAL_ACTION_KEYS and not talked_in_world
+                and getattr(person, "social_interaction_tracker", None) is not None):
+            dominant = person.emotion_system.get_dominant_emotions(1)
+            emotion = dominant[0]["name"].lower() if dominant else "neutral"
+            person.social_interaction_tracker.record_social_action(
+                action_description=chosen,
+                emotional_tone=_tone_map.get(emotion, "neutral"),
+            )
+
+        # Detect location change
+        new_location = outcome.place if outcome is not None else _detect_location_from_action(chosen)
+        if new_location:
+            old_location = context.get("jenbina_location", "Jenbina's House")
+            if new_location != old_location:
+                context["jenbina_location"] = new_location
+                print(f"  Location changed: {old_location} -> {new_location}")
+                record_move(event_log, old_location, new_location)
 
     # ==================================================================
-    # Stage 4: Checks & Analysis
+    # Stage 4: How it felt
     # ==================================================================
     stage("reflecting…")
     print(f"{'─'*40}")
-    print(f"  Stage 4: Checks & Analysis")
+    print(f"  Stage 4: Analysis")
     print(f"{'─'*40}")
-    asimov_chain = create_asimov_check_system(llm_json_mode)
-    action_situation = f"Action taken: {action_response.get('chosen_action', 'unknown')}. Reasoning: {action_response.get('reasoning', '')}"
-    if outcome is not None and outcome.summary:
-        action_situation += f" What happened: {outcome.summary}"
+    if held_back:
+        action_situation = (f"I wanted to: {chosen}. Reasoning: {reasoning} "
+                            f"I held back and did not do it: {asimov_response.get('explanation', '')}")
+    else:
+        action_situation = f"Action taken: {chosen}. Reasoning: {reasoning}"
+        if outcome is not None and outcome.summary:
+            action_situation += f" What happened: {outcome.summary}"
 
-    print(f"  [4] Running safety check + emotion analysis in parallel...")
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        asimov_future = executor.submit(asimov_chain, action_response)
-        emotion_future = executor.submit(
-            analyze_emotion_impact,
+    # After the action: a failure here must not undo the beat, whose effects
+    # (and anything done in a real world) have already happened.
+    try:
+        emotion_adjustments = analyze_emotion_impact(
             llm=llm_json_mode,
             situation=action_situation,
             emotion_system=person.emotion_system,
             maslow_needs=person.maslow_needs,
         )
-
-        with waiting():
-            asimov_response = asimov_future.result()
-            emotion_adjustments = emotion_future.result()
-
-    print(f"  Safety check complete")
-    _print_json("Asimov Response", asimov_response)
+    except Exception as err:
+        logger.warning("Emotion analysis failed after the action; no emotion adjustment this beat: %s", err)
+        emotion_adjustments = {}
 
     if emotion_adjustments:
         person.emotion_system.apply_adjustments(emotion_adjustments)
-        record_mood(event_log, emotions_before, person.get_emotions_snapshot(), "action")
+        record_mood(event_log, emotions_at_action, person.get_emotions_snapshot(), "action")
         print(f"  Emotions: " + ", ".join(f"{k}: {v:+.0f}" for k, v in emotion_adjustments.items()))
         _print_json("Emotion Adjustments", emotion_adjustments)
     else:
@@ -691,11 +777,10 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     needs_after = person.get_needs_snapshot()
     emotions_after = person.get_emotions_snapshot()
     satisfaction_after = person.maslow_needs.get_overall_satisfaction()
-    sat_delta = satisfaction_after - satisfaction_before
-    state_response = summarize_state_change(needs_before, needs_after, satisfaction_before, satisfaction_after)
-    chosen_action = action_response.get("chosen_action", "unknown") if isinstance(action_response, dict) else str(action_response)
-    reasoning = action_response.get("reasoning", "") if isinstance(action_response, dict) else ""
-    record_action(event_log, action_response, satisfaction_before, satisfaction_after, world_summary)
+    sat_delta = satisfaction_after - satisfaction_at_action
+    state_response = summarize_state_change(needs_at_action, needs_after, satisfaction_at_action, satisfaction_after)
+    chosen_action = chosen
+    record_action(event_log, action_response, satisfaction_at_action, satisfaction_after, world_summary)
     world_ctx = {
         "location": world_summary.get("location", {}).get("name", "unknown"),
         "time_of_day": world_summary.get("time", {}).get("time_of_day", "unknown"),
@@ -708,22 +793,24 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     experience = None
     goals_before = snapshot_goals(person.goal_system)
 
-    if person.learning_system is not None:
+    # Held back, she did nothing: there is no experience to learn from, no
+    # plan step taken and no goal advanced.
+    if person.learning_system is not None and not held_back:
         print(f"  Recording experience...")
         experience = person.learning_system.record_experience(
             action_taken=chosen_action,
             action_reasoning=reasoning,
-            needs_before=needs_before,
+            needs_before=needs_at_action,
             needs_after=needs_after,
-            emotions_before=emotions_before,
+            emotions_before=emotions_at_action,
             emotions_after=emotions_after,
             world_context=world_ctx,
-            overall_satisfaction_before=satisfaction_before,
+            overall_satisfaction_before=satisfaction_at_action,
             overall_satisfaction_after=satisfaction_after,
         )
 
         delta_icon = "UP" if sat_delta >= 0 else "DOWN"
-        print(f"  {delta_icon} Satisfaction: {satisfaction_before:.1f}% -> {satisfaction_after:.1f}% ({sat_delta:+.1f}%)")
+        print(f"  {delta_icon} Satisfaction: {satisfaction_at_action:.1f}% -> {satisfaction_after:.1f}% ({sat_delta:+.1f}%)")
         stats = person.learning_system.get_learning_stats()
         print(f"  Lessons: {stats['active_lessons']} active | {stats['total_experiences']} total experiences")
 
@@ -803,12 +890,12 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     # Goal events once, after plans had their say (finishing a plan advances its goal)
     record_goal_changes(event_log, goals_before, snapshot_goals(person.goal_system))
 
-    if getattr(person, "self_narrative", None) is not None:
+    if getattr(person, "self_narrative", None) is not None and not held_back:
         if experience is None:
             experience = SimpleNamespace(
                 action_taken=chosen_action,
                 action_reasoning=reasoning,
-                overall_satisfaction_before=satisfaction_before,
+                overall_satisfaction_before=satisfaction_at_action,
                 overall_satisfaction_after=satisfaction_after,
                 timestamp=time.time(),
             )
@@ -907,4 +994,6 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         "fell_asleep": fell_asleep,
         "proactive_sent_to": proactive_sent_to,
         "world_outcome": outcome.to_dict() if outcome is not None else None,
+        "safety_check": asimov_response,
+        "held_back": held_back,
     }
