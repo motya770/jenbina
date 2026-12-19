@@ -295,17 +295,27 @@ class PlanningSystem:
     # -- step evaluation ----------------------------------------------------
 
     def evaluate_step(self, experience) -> Optional[str]:
-        """Evaluate current step after a cycle. Returns status string or None."""
+        """Evaluate current step after a cycle. Returns status string or None.
+
+        The decision says whether it followed the step it was shown
+        (``experience.plan_step``: ``"follow"`` or ``"defer"``). Without that
+        answer, the step counts as followed when its action hint and the
+        action's text contain each other.
+        """
         result = self.get_current_step()
         if result is None:
             return None
 
         plan, step = result
-        action_lower = experience.action_taken.lower()
-        hint_lower = step.action_hint.lower()
-
-        # Check if the action decision followed the plan
-        action_matched = hint_lower in action_lower or action_lower in hint_lower
+        answer = getattr(experience, "plan_step", None)
+        if answer == "follow":
+            action_matched = True
+        elif answer == "defer":
+            action_matched = False
+        else:
+            action_lower = experience.action_taken.lower()
+            hint_lower = step.action_hint.lower()
+            action_matched = hint_lower in action_lower or action_lower in hint_lower
 
         step.actual_cycles += 1
 
