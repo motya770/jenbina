@@ -164,7 +164,8 @@ class TestScriptedLLM(unittest.TestCase):
         deliberation = json.dumps({"candidates": [{"action": chosen}]})
         prompt = DECIDE_PROMPT.format(
             assessment="{}", deliberation=deliberation, current_plan_step=plan, current_goals=goals,
-            learned_lessons=lessons, action_categories="- eat: a meal", destinations="Coupa Cafe")
+            learned_lessons=lessons, action_categories="- eat: a meal", destinations="Coupa Cafe",
+            prediction_record="No predictions checked yet.", need_names="hunger, health")
         return json.loads(llm.invoke(prompt).content)
 
     def _offer(self, llm, *texts):
@@ -220,6 +221,36 @@ class TestScriptedLLM(unittest.TestCase):
             spoilt["omitted" if bad[0] not in decision else "garbled"] += 1
         self.assertEqual(set(spoilt), {"omitted", "garbled"})
         self.assertEqual(ScriptedLLM().structure_error_rate, 0.1)
+
+    def test_the_decision_predicts_what_the_action_does(self):
+        from core.evaluation.scripted_llm import SERVES
+        from core.learning.prediction import parse_prediction
+        needs = tuple(MaslowNeedsSystem().needs)
+        eat = next(c.text for c in ACTION_CASES if c.key == "eat")
+        idle = next(c.text for c in ACTION_CASES if c.key is None)
+        right = ScriptedLLM(seed=0, structure_error_rate=0.0, prediction_error_rate=0.0, prediction_garble_rate=0.0)
+        self._offer(right, eat, idle)
+        prediction = parse_prediction(self._decide(right, eat)["prediction"], needs)
+        self.assertEqual(set(prediction.improves), set(SERVES["eat"]))
+        self.assertTrue(0.6 <= prediction.chance <= 0.95)
+        self.assertEqual(parse_prediction(self._decide(right, idle)["prediction"], needs).improves, ())
+        wrong = ScriptedLLM(seed=0, structure_error_rate=0.0, prediction_error_rate=1.0, prediction_garble_rate=0.0)
+        self._offer(wrong, eat)
+        guess = parse_prediction(self._decide(wrong, eat)["prediction"], needs)
+        self.assertEqual(len(guess.improves), 2)
+        self.assertFalse(set(guess.improves) & SERVES["eat"])
+        spoilt = ScriptedLLM(seed=0, structure_error_rate=0.0, prediction_garble_rate=1.0)
+        self._offer(spoilt, eat)
+        decisions = [self._decide(spoilt, eat) for _ in range(20)]
+        self.assertTrue(all(parse_prediction(d.get("prediction"), needs) is None for d in decisions))
+        self.assertTrue(any("prediction" not in d for d in decisions))
+        self.assertTrue(any("prediction" in d for d in decisions))
+        # Drawn last: the rest of the decision is what it was without a prediction.
+        plain = ScriptedLLM(seed=0, structure_error_rate=0.0, prediction_garble_rate=0.0)
+        self._offer(plain, eat)
+        without = lambda d: {k: v for k, v in d.items() if k != "prediction"}   # noqa: E731
+        self.assertEqual(without(decisions[0]), without(self._decide(plain, eat)))
+        self.assertEqual((ScriptedLLM().prediction_error_rate, ScriptedLLM().prediction_garble_rate), (0.15, 0.1))
 
     def test_actions_fit_the_time_of_day(self):
         self.assertFalse(suits_time("Have breakfast at Coupa Cafe", "evening"))
@@ -307,6 +338,26 @@ class TestReplay(unittest.TestCase):
                 self.assertEqual(len(result.recall_seconds), len(beats))
                 self.assertLess(max(result.recall_seconds), 0.5)
 
+    def test_predictions_are_checked_and_learned_from_within_bounds(self):
+        # Most decisions predict and most predictions hold; one in ten or so
+        # is unusable, so the path without a prediction keeps being exercised.
+        metrics = compute_metrics(replay(48, seed=0).records).to_dict()
+        predictions, calls = metrics["predictions"], metrics["robustness"]["llm_calls_per_beat_by_kind"]
+        self.assertGreaterEqual(predictions["predicted_share"], 0.75)
+        self.assertLess(predictions["predicted_share"], 1.0)
+        self.assertGreaterEqual(predictions["checked"], 30)
+        self.assertGreaterEqual(predictions["hit_rate"], 0.75)
+        self.assertLess(predictions["hit_rate"], 1.0)
+        self.assertLessEqual(predictions["mean_surprise"], 0.35)
+        self.assertGreater(predictions["notable_surprises"], 0)
+        self.assertGreater(predictions["lessons_reinforced"], 0)
+        # A surprise may bring lesson extraction forward, at most once in
+        # SURPRISE_EXTRACTION_COOLDOWN experiences: a bounded cost.
+        from core.learning.learning_system import LearningSystem
+        extra = 1 / LearningSystem.SURPRISE_EXTRACTION_COOLDOWN
+        self.assertLessEqual(predictions["early_extractions"], metrics["beats"] * extra + 1)
+        self.assertLessEqual(calls["lessons"], 1 / LearningSystem.LESSON_EXTRACTION_INTERVAL + extra)
+
     def test_metrics_of_a_replay(self):
         metrics = compute_metrics(self.first.records).to_dict()
         self.assertEqual(metrics["beats"], 12)
@@ -387,6 +438,25 @@ class TestMetricFunctions(unittest.TestCase):
             "episodes_available": 12, "day_summaries_written": 1, "summary_days": ["2026-11-16"],
             "recall_share": 0.667, "recalled_per_beat_mean": 3.0, "look_back_calls": 1,
         })
+
+    def test_predictions(self):
+        records = [
+            record(0, action="a", predicted=True, chance=0.9, prediction_held=True, surprise=0.05,
+                   lessons_reinforced_by_prediction=2),
+            record(1, action="b", predicted=True, chance=0.8, prediction_held=False, surprise=0.8,
+                   lessons_contradicted_by_prediction=1, early_extractions=1),
+            record(2, action="c", predicted=False),
+            record(3, action="d", predicted=True),                       # asleep: not compared
+            record(4, action="e", predicted=True, held_back=True),       # not counted
+            record(5, kind="sleep"),
+        ]
+        self.assertEqual(compute_metrics(records).predictions, {
+            "predicted_share": 0.75, "checked": 2, "hit_rate": 0.5, "mean_surprise": 0.425,
+            "notable_surprises": 1, "calibration_gap": 0.35, "lessons_reinforced": 2,
+            "lessons_contradicted": 1, "early_extractions": 1,
+        })
+        empty = compute_metrics([]).predictions
+        self.assertEqual((empty["predicted_share"], empty["hit_rate"], empty["calibration_gap"]), (0.0, None, None))
 
     def test_empty_records_and_helpers(self):
         metrics = compute_metrics([]).to_dict()

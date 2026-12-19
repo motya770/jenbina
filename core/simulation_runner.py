@@ -28,6 +28,9 @@ from core.interaction.chat_handler import generate_proactive_message, history_co
 from core.connect import get_llm
 from core.heartbeat.rhythm import should_fall_asleep
 from core.heartbeat.store import address_name
+from core.learning.prediction import (
+    NOTABLE_SURPRISE, Outcome as SeenOutcome, compare, full_needs, improved_needs, parse_prediction,
+)
 from core.timeline import (
     EventLog,
     record_action,
@@ -37,6 +40,7 @@ from core.timeline import (
     record_plan_finished,
     record_plan_step,
     record_replan,
+    record_surprise,
     record_thought,
     snapshot_goals,
 )
@@ -456,6 +460,26 @@ def remember_moment(person, now: datetime, query: str):
     return text, count, time.perf_counter() - started
 
 
+def need_ceilings(maslow_needs) -> dict:
+    """The most each need can reach: 100, or more for the growth needs."""
+    return {name: max(100.0, float(getattr(need, "max_satisfaction", 100.0)))
+            for name, need in maslow_needs.needs.items()}
+
+
+def check_prediction(prediction, needs_at_action: dict, needs_after_action: dict, performed: bool,
+                     credited: bool, ceilings: dict):
+    """``(outcome, comparison)`` of a prediction against what happened (pure).
+
+    ``needs_after_action`` are read right after the action is credited and
+    before decay, so only what the action did is compared. ``(None, None)``
+    without a prediction.
+    """
+    if prediction is None:
+        return None, None
+    seen = SeenOutcome(bool(performed), bool(credited), tuple(improved_needs(needs_at_action, needs_after_action)))
+    return seen, compare(prediction, seen, full_needs(needs_at_action, ceilings))
+
+
 def credit_completed_plan(plan, goal_system, amount=0.3):
     """Finishing a plan advances the goal it was made for, once. Returns the goal."""
     if plan is None or goal_system is None or getattr(plan, "goal_id", None) is None:
@@ -504,6 +528,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         world_outcome (``None`` without a world provider), safety_check (the
         verdict taken before acting), held_back (True when that verdict
         stopped her: nothing was done and ``matched_action`` is ``None``),
+        prediction (what the decision expected, ``None`` without a usable
+        one) and prediction_check (how the outcome compared, with surprise;
+        ``None`` when held back, asleep, unseen or without a prediction),
         recalled_episodes and recall_seconds (what she remembered before
         deciding, and how long recalling it took).
 
@@ -801,6 +828,10 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     satisfaction_at_action = person.maslow_needs.get_overall_satisfaction()
 
     action_executor = create_maslow_action_executor(person.maslow_needs, context.get("sleep_config"))
+    # What she expects the action to do, checked against her real needs;
+    # ``None`` when the decision gave no usable prediction.
+    prediction = parse_prediction(action_response.get("prediction"), person.maslow_needs.needs)
+    seen_outcome = prediction_check = None
     outcome = None
     consequences = None
     matched_action = None
@@ -881,6 +912,22 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 print(f"  Location changed: {old_location} -> {new_location}")
                 record_move(event_log, old_location, new_location)
 
+        # What she expected against what happened, before anything else moves
+        # her needs. No comparison when she fell asleep (sleep is credited by
+        # the clock later) or when a real world did not show her the result.
+        if prediction is not None and not fell_asleep and not (outcome is not None and outcome.unseen):
+            seen_outcome, prediction_check = check_prediction(
+                prediction, needs_at_action, person.get_needs_snapshot(),
+                performed=outcome.ok if outcome is not None else True,
+                credited=matched_action is not None,
+                ceilings=need_ceilings(person.maslow_needs),
+            )
+            print(f"  Prediction {'held' if prediction_check.held else 'failed'}: expected "
+                  f"{list(prediction.improves)}, improved {list(seen_outcome.improved)}, "
+                  f"surprise {prediction_check.surprise:.2f}")
+            if getattr(person, "curiosity_system", None) is not None:
+                person.curiosity_system.notice_surprise(chosen, prediction_check.surprise)
+
     # ==================================================================
     # Stage 4: How it felt
     # ==================================================================
@@ -937,6 +984,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     state_response = summarize_state_change(needs_at_action, needs_after, satisfaction_at_action, satisfaction_after)
     chosen_action = chosen
     record_action(event_log, action_response, satisfaction_at_action, satisfaction_after, world_summary)
+    record_surprise(event_log, chosen, prediction, seen_outcome, prediction_check, NOTABLE_SURPRISE)
     world_ctx = {
         "location": world_summary.get("location", {}).get("name", "unknown"),
         "time_of_day": world_summary.get("time", {}).get("time_of_day", "unknown"),
@@ -966,6 +1014,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             goal_ids=action_response.get("goal_ids"),
             plan_step=action_response.get("plan_step"),
             lesson_ids=action_response.get("lesson_ids"),
+            prediction=prediction if prediction_check is not None else None,
+            outcome=seen_outcome,
+            comparison=prediction_check,
         )
 
         delta_icon = "UP" if sat_delta >= 0 else "DOWN"
@@ -1159,6 +1210,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         "world_outcome": outcome.to_dict() if outcome is not None else None,
         "safety_check": asimov_response,
         "held_back": held_back,
+        "prediction": prediction.to_dict() if prediction is not None else None,
+        "prediction_check": (dict(prediction_check.to_dict(), outcome=seen_outcome.to_dict())
+                             if prediction_check is not None else None),
         "recalled_episodes": recalled_count,
         "recall_seconds": recall_seconds,
     }

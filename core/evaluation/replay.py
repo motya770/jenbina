@@ -87,6 +87,18 @@ class BeatRecord:
     episodes_available: int = 0
     day_summary: str = ""
     look_back_calls: int = 0
+    # What she expected of the action and how it compared (beats): whether
+    # the decision carried a usable prediction, its chance, whether it held
+    # and the surprise (``None`` without a comparison); lessons reinforced or
+    # contradicted through the prediction, and lesson extractions a surprise
+    # brought forward.
+    predicted: bool = False
+    chance: Optional[float] = None
+    prediction_held: Optional[bool] = None
+    surprise: Optional[float] = None
+    lessons_reinforced_by_prediction: int = 0
+    lessons_contradicted_by_prediction: int = 0
+    early_extractions: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -285,6 +297,9 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
         "world_state_factory": make_world, "clock": clock,
     }
     record.kind = "beat"
+    learning = person.learning_system
+    updates_before = dict(learning.lesson_updates) if learning is not None else {}
+    early_before = learning.early_extractions if learning is not None else 0
     try:
         result = run_single_iteration_headless(
             person=person, llm_json_mode=llm, meta_cognitive_system=meta,
@@ -303,6 +318,19 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
     record.held_back = bool(result["held_back"])
     record.fell_asleep = bool(result["fell_asleep"])
     record.recalled = int(result.get("recalled_episodes") or 0)
+    prediction, check = result.get("prediction"), result.get("prediction_check")
+    record.predicted = prediction is not None
+    if check is not None:
+        record.chance = prediction["chance"]
+        record.prediction_held = bool(check["held"])
+        record.surprise = float(check["surprise"])
+    if learning is not None:
+        updates = learning.lesson_updates
+        record.lessons_reinforced_by_prediction = (updates["prediction_reinforced"]
+                                                   - updates_before.get("prediction_reinforced", 0))
+        record.lessons_contradicted_by_prediction = (updates["prediction_contradicted"]
+                                                     - updates_before.get("prediction_contradicted", 0))
+        record.early_extractions = learning.early_extractions - early_before
     if recall_seconds is not None:
         recall_seconds.append(float(result.get("recall_seconds") or 0.0))
     label_for = getattr(llm, "label_for", None)

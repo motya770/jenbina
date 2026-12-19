@@ -17,7 +17,11 @@ destination of the action it picked (so crediting through them is an upper
 bound a live LLM can only approach), ``plan_step`` and the goal and lesson
 ids it judges by the rules in ``_structure``. At ``structure_error_rate``
 it leaves out or garbles one field, so the fallback to the sentence keeps
-being exercised. A prompt with no known marker raises
+being exercised. It also predicts what the action will do (``prediction``:
+the two needs the labelled key serves most, ``_prediction``), wrong at
+``prediction_error_rate`` and spoilt at ``prediction_garble_rate``, drawn
+after every other choice so the rest of the decision is unchanged. A prompt
+with no known marker raises
 ``UnknownPromptError`` and is also kept in ``unknown``, because several
 chains swallow exceptions from the LLM.
 """
@@ -106,6 +110,13 @@ SERVES: dict[str, frozenset[str]] = {
 # out, or given a value the beat cannot use.
 _GARBLED = {"action_category": "self-care", "destination": "somewhere nearby", "plan_step": "maybe",
             "goal_ids": "all of them", "lesson_ids": "yes"}
+# How a prediction is spoilt: a sentence, needs she does not have, a chance
+# that is not a probability. (Leaving it out is the fourth way.)
+_GARBLED_PREDICTIONS = (
+    "It should help me feel better.",
+    {"improves": ["happiness", "energy"], "chance": 0.8},
+    {"improves": ["hunger"], "chance": 80},
+)
 
 
 class UnknownPromptError(RuntimeError):
@@ -176,9 +187,12 @@ class ScriptedLLM:
     """A seeded, prompt-recognising LLM double for replaying beats."""
 
     def __init__(self, seed: int = 0, cases: tuple[LabelledAction, ...] = ACTION_CASES,
-                 actions_per_scene: int = 8, structure_error_rate: float = 0.1):
+                 actions_per_scene: int = 8, structure_error_rate: float = 0.1,
+                 prediction_error_rate: float = 0.15, prediction_garble_rate: float = 0.1):
         self.seed = seed
         self.structure_error_rate = structure_error_rate
+        self.prediction_error_rate = prediction_error_rate
+        self.prediction_garble_rate = prediction_garble_rate
         self.cases = cases
         self.actions_per_scene = actions_per_scene
         # The host attaches its mind-lock handler here; nothing else reads it.
@@ -395,7 +409,30 @@ class ScriptedLLM:
                 del decision[field]
             else:
                 decision[field] = _GARBLED[field]
+        prediction = self._prediction(chosen, rng)
+        if prediction is not None:
+            decision["prediction"] = prediction
         return decision
+
+    def _prediction(self, chosen: str, rng: random.Random):
+        """What a reasonable model expects ``chosen`` to do, or a spoilt answer.
+
+        Right: the needs the action's labelled key serves most (``SERVES``;
+        none for an action that serves no need), with a chance of 0.6 to 0.95.
+        Wrong (``prediction_error_rate``): two needs it does not serve, with a
+        chance of 0.5 to 0.9, since a model does not know when it is wrong.
+        Spoilt (``prediction_garble_rate``): left out (``None``) or unusable.
+        """
+        if rng.random() < self.prediction_garble_rate:
+            index = rng.randrange(len(_GARBLED_PREDICTIONS) + 1)
+            return _GARBLED_PREDICTIONS[index] if index < len(_GARBLED_PREDICTIONS) else None
+        with self._lock:
+            key = self._labels.get(chosen)
+        serves = SERVES.get(key or "", frozenset())
+        if rng.random() < self.prediction_error_rate:
+            others = sorted(set(NEED_LEVELS) - serves)
+            return {"improves": rng.sample(others, 2), "chance": round(rng.uniform(0.5, 0.9), 2)}
+        return {"improves": sorted(serves), "chance": round(rng.uniform(0.6, 0.95), 2)}
 
     def _structure(self, chosen: str, text: str) -> dict:
         """The structured fields for ``chosen``, judged simply.

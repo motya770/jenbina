@@ -38,7 +38,8 @@ class TestPromptTemplates(unittest.TestCase):
 
     def test_decide_prompt_has_required_variables(self):
         expected = {"assessment", "deliberation", "current_plan_step", "current_goals",
-                    "learned_lessons", "action_categories", "destinations"}
+                    "learned_lessons", "action_categories", "destinations",
+                    "prediction_record", "need_names"}
         self.assertEqual(set(DECIDE_PROMPT.input_variables), expected)
 
 
@@ -207,6 +208,21 @@ class TestStructuredDecision(unittest.TestCase):
         self.assertIn(f"[{goal.id}] [short_term] Eat well", prompt)
         self.assertIn(f"[{lesson.id}] [action_outcome] Tea calms me", prompt)
         self.assertIn("Suggested action: cook lunch", prompt)
+
+    def test_a_prediction_is_asked_for_with_her_needs_and_her_record(self):
+        from core.learning.learning_system import LearningSystem
+        from core.person.person import Person
+        prompt = self._decide_prompt()
+        self.assertIn('- prediction: what I expect the action to do, {"improves": [the needs it will raise, '
+                      'names from: hunger, thirst, sleep,', prompt)
+        self.assertIn('"chance": 0.0 to 1.0, how likely it is to work as intended}', prompt)
+        self.assertIn("How my predictions have turned out: No predictions checked yet.\n", prompt)
+        person = Person()
+        person.learning_system = LearningSystem(MagicMock())
+        person.learning_system.calibration.add(0.9, False)
+        record = self._decide_prompt(person).split("How my predictions have turned out: ", 1)[1].split("\n")[0]
+        self.assertEqual(record, "of my last 1 predictions 0% came true, while I gave them 90% on average; "
+                                 "when I was 70%+ sure, 0 of 1 came true.")
 
 
 if __name__ == "__main__":
