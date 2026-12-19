@@ -251,7 +251,7 @@ export OPENAI_API_KEY="your_openai_api_key_here"
 streamlit run core/app.py
 ```
 
-Her heart beats for as long as the app is running. For detailed setup instructions (Neo4j, environment variables, API keys), see **[INSTALL.md](INSTALL.md)**.
+Her heart beats for as long as the app is running. For detailed setup instructions (Google sign-in, environment variables, the heartbeat runner), see **[INSTALL.md](INSTALL.md)**.
 
 ### Without the UI
 
