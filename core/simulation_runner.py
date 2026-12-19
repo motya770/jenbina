@@ -363,7 +363,10 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             world such as MinecraftWorld) with world_memory (its saved dict);
             its perform is given her voice for a talk and still_hosting,
             still_hosting (callable; when it returns False the beat raises
-            BeatAbandoned instead of acting in a real world). Without an event_log,
+            BeatAbandoned instead of acting in a real world), world_state_factory
+            (callable taking person_location and returning a WorldState, used
+            instead of create_comprehensive_world_state; an evaluation replay
+            passes one that reads its simulated clock). Without an event_log,
             user_db and user_id provide the legacy event-log fallback.
 
     Returns:
@@ -429,7 +432,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     if scene is not None:
         world = scene.world_state
     else:
-        world = create_comprehensive_world_state(person_location=current_location)
+        # A replay passes its own factory to see the world at simulated time.
+        make_world = context.get("world_state_factory") or create_comprehensive_world_state
+        world = make_world(person_location=current_location)
     world_summary = get_world_state_summary(world)
     if scene is not None:
         world_summary["body"] = scene.body
