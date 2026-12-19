@@ -108,7 +108,7 @@ Jenbina is one being, not a simulation someone steps through:
 - **Beats** — while her host is running she takes a moment of life (a "beat") every 15 minutes: she looks at her world, thinks, decides, acts, and her needs and mood move with what happened.
 - **Sleep and wake** — she falls asleep and wakes on her own rhythm. Asleep, she takes no decisions and makes no LLM calls; a message can wake her.
 - **Honest lost time** — when her host was not running, she notices the gap on return instead of pretending it did not happen, and is not punished for it.
-- **Private conversations** — what one person says to her stays out of her conversations with everyone else, and chat stays responsive while a beat is under way.
+- **Private conversations** — what one person says to her, and who they are, stays out of her conversations with everyone else: she can mention that she talked with other people today, never who or what was said. Chat stays responsive while a beat is under way.
 - **A bounded bill** — beats are capped per day (80 by default) and back off when the LLM provider is failing.
 
 ### The Home Screen
