@@ -881,6 +881,41 @@ class TestTurnsAndStepOnce(HostCase):
             self.assertEqual((turn.person_key, turn.display_name), ("user:2", "Ann"))
 
 
+class TestHeartLoop(HostCase):
+    def test_an_exception_from_a_pass_does_not_end_the_heart(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0)
+        passes = []
+
+        def tick():
+            passes.append(1)
+            if len(passes) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            if len(passes) == 3:
+                self.host._stop.set()                    # a stop request still ends it
+            return Step(WAIT)
+
+        with patch.object(self.host, "tick", side_effect=tick):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR") as logs:
+                self.host._heart_loop()
+        self.assertEqual(len(passes), 3)
+        self.assertIn("Traceback", "\n".join(logs.output))
+
+    def test_a_lost_lease_still_ends_the_heart(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0)
+        passes = []
+
+        def tick():
+            passes.append(1)
+            self.host._lost_lease()
+            raise RuntimeError("after the lease was lost")
+
+        with patch.object(self.host, "tick", side_effect=tick):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR"):
+                self.host._heart_loop()
+        self.assertEqual(len(passes), 1)
+        self.assertFalse(self.host.hosting)
+
+
 class TestRealStakes(HostCase):
     def test_collapse_puts_her_to_sleep_without_a_beat_and_she_wakes_by_the_usual_rules(self):
         needs = self.host.person.maslow_needs

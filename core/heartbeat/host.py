@@ -350,8 +350,13 @@ class JenbinaHost:
             self.stop()
 
     def _heart_loop(self) -> None:
+        # One failed pass must not end her heart. A lost lease or a stop
+        # request sets ``_stop``, which this loop still obeys.
         while not self._stop.wait(self.config.loop_period_seconds):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - keep beating; the next pass retries
+                logger.exception("Jenbina's heart pass raised; her heart keeps beating.")
 
     def _pulse_loop(self) -> None:
         while not self._stop.wait(self.config.loop_period_seconds):
@@ -615,13 +620,25 @@ class JenbinaHost:
             logger.warning("Jenbina's look back on %s had no usable summary; trying again next time.", day)
             return
         with self.lock:
-            if not self.hosting or not self.autobiography.keep(summary, owner=self.owner):
+            if not self.hosting:
                 return
-            self._record(make_day_review(summary), self.clock())
-            narrative = getattr(self.person, "self_narrative", None)
-            if narrative is not None and summary.learned:
-                narrative.integrate_reflection(summary.learned)
-            self.save()
+            try:
+                kept = self.autobiography.keep(summary, owner=self.owner)
+            except Exception as err:  # noqa: BLE001 - nothing was kept: the day is carried over
+                logger.warning("Jenbina could not keep her look back on %s; it will be part of "
+                               "the next summary: %s: %s", day, type(err).__name__, err)
+                return
+            if not kept:
+                return
+            try:
+                self._record(make_day_review(summary), self.clock())
+                narrative = getattr(self.person, "self_narrative", None)
+                if narrative is not None and summary.learned:
+                    narrative.integrate_reflection(summary.learned)
+                self.save()
+            except Exception:  # noqa: BLE001 - the summary itself is kept
+                logger.exception("Jenbina kept her look back on %s but could not finish "
+                                 "recording it.", day)
 
     def _sleep_tick(self, now: datetime) -> None:
         s = self.situation

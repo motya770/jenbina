@@ -9,7 +9,7 @@ import threading
 import types
 import unittest
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
 from core.heartbeat.host import JenbinaHost
@@ -424,6 +424,42 @@ class TestHostLooksBack(unittest.TestCase):
         self.assertEqual([d.day for d in days], ["2026-11-17"])
         # yesterday's twelve moments and first sleep are carried over, with tonight's sleep
         self.assertEqual(days[0].episodes, 14)
+
+    def test_a_failed_summary_write_does_not_stop_her_heart_and_is_carried_over(self):
+        host = None
+        llm = FakeJsonLLM(lambda: host)
+        host = self.make_host(llm)
+        self.live_a_day(host)
+        with host.lock:
+            host.situation.awake_since = self.now - timedelta(hours=21)
+            host.situation.last_beat_at = self.now
+        real_save = self.store.save_day_summary
+        self.store.save_day_summary = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+        with self.assertLogs("jenbina.heartbeat", level="WARNING") as logs:
+            host.tick()                                 # must not raise out of the heart's pass
+        self.assertIn("OperationalError", "\n".join(logs.output))
+        self.assertEqual(host.situation.phase, ASLEEP)
+        self.assertEqual(self.store.get_day_summaries(), [])
+        self.store.save_day_summary = real_save
+        self.now += timedelta(days=1)
+        with host.lock:
+            host.situation.phase = AWAKE
+        self.fall_asleep(host)
+        days = self.store.get_day_summaries()
+        self.assertEqual([d.day for d in days], ["2026-11-17"])
+        self.assertEqual(days[0].episodes, 14)          # yesterday's moments were carried over
+
+    def test_a_failed_save_after_keeping_the_summary_is_logged_not_raised(self):
+        host = None
+        llm = FakeJsonLLM(lambda: host)
+        host = self.make_host(llm)
+        self.live_a_day(host)
+        with host.lock:
+            host._fall_asleep(self.now, "chose")
+        with patch.object(host, "save", side_effect=sqlite3.OperationalError("disk I/O error")):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR"):
+                host.step_once()                        # its finally looks back; it must not raise
+        self.assertEqual(len(self.store.get_day_summaries()), 1)
 
     def test_too_little_to_look_back_on_makes_no_call(self):
         host = None
