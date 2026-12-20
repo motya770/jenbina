@@ -282,6 +282,22 @@ class TestHonestDeferral(unittest.TestCase):
         self.assertEqual(new.goal_horizon, "short_term")
         self.assertEqual(self.system.get_current_step(), (new, new.steps[1]))
 
+    def test_an_excused_suspension_never_makes_an_unstructured_step_stuck(self):
+        plan = Plan("Get food", 0)
+        plan.steps = [PlanStep("Walk to store", "walk to store", "", estimated_cycles=1, status="active")]
+        system = system_with(plan)
+        urgent = StepEvidence("eat", "eat", "Jenbina's House", defer_reason="urgent_need", urgent={"hunger": 30.0})
+        for _ in range(5):
+            self.assertEqual(system.evaluate_step(experience("eat soup", "defer"), urgent), "step_suspended")
+        self.assertEqual(plan.steps[0].actual_cycles, 0)
+        self.assertIsNone(system.check_for_replan({}, {}))
+        system.llm.invoke.assert_not_called()
+        self.assertEqual(plan.status, "active")
+        # A deferral that is not excused still counts, as before.
+        system.evaluate_step(experience("eat soup", "defer"),
+                             StepEvidence("eat", "eat", "Jenbina's House", defer_reason="not_possible"))
+        self.assertEqual(plan.steps[0].actual_cycles, 1)
+
     def test_urgent_needs_come_from_her_own_needs(self):
         needs = MaslowNeedsSystem()
         for need in needs.needs.values():

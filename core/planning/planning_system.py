@@ -20,8 +20,9 @@ How a step is judged (``evaluate_step``):
 A step she did not follow is a deferral with a reason from ``DEFER_REASONS``.
 An ``urgent_need`` deferral confirmed by her needs (``urgent_needs``, and
 what she did serves one of them) suspends the plan without counting against
-it; it resumes when she follows the step again. Every other deferral counts
-toward ``OVERRIDE_THRESHOLD``, and ``plan_obsolete`` asks for a replan at
+it, and its cycles do not count toward being stuck; it resumes when she
+follows the step again. Every other deferral counts toward
+``OVERRIDE_THRESHOLD``, and ``plan_obsolete`` asks for a replan at
 once. A replan keeps the completed steps.
 """
 import time
@@ -585,10 +586,6 @@ class PlanningSystem:
             hint_lower = step.action_hint.lower()
             action_matched = hint_lower in action_lower or action_lower in hint_lower
 
-        if action_matched or not structured:
-            # Unstructured steps keep counting every cycle, as before.
-            step.actual_cycles += 1
-
         reason = None
         excused = False
         if action_matched:
@@ -625,6 +622,12 @@ class PlanningSystem:
                 if reason == PLAN_OBSOLETE:
                     plan.replan_reason = "the plan no longer makes sense"
                 status = "step_overridden"
+
+        # A followed step counts the cycle; an unstructured step also counts
+        # the ones set aside (as before), except an excused suspension, which
+        # never counts toward being stuck.
+        if action_matched or (not structured and not excused):
+            step.actual_cycles += 1
 
         self.last_evaluation = {
             "result": status, "followed": bool(action_matched), "claim": claim, "reason": reason,
