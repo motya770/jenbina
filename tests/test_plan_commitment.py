@@ -372,6 +372,35 @@ class TestEvidenceAndFinishing(unittest.TestCase):
         unclear = SimpleNamespace(action=None, need_key=None)
         self.assertIsNone(plan_evidence({"plan_defer_reason": 7}, None, unclear, "Home", {}).attempted_key)
 
+    def test_a_failed_real_world_action_never_completes_an_unstructured_step(self):
+        def one_step_plan():
+            plan = Plan("Build a hut", 0, goal_horizon="short_term")
+            plan.steps = [PlanStep("Chop wood", "chop wood", "", status="active")]   # no structure
+            return plan, system_with(plan)
+
+        action = SimpleNamespace(need_key="work_on_goals")
+        failed = SimpleNamespace(ok=False, action=action, need_key=None)
+        evidence = plan_evidence({"plan_step": "follow"}, None, failed, "Forest", {})
+        self.assertIs(evidence.world_ok, False)
+        plan, system = one_step_plan()
+        # She claims to follow and her satisfaction did not drop, but the bridge says it failed.
+        self.assertEqual(system.evaluate_step(experience("chop wood", "follow", 50, 50), evidence),
+                         "step_in_progress")
+        self.assertEqual((plan.status, plan.current_step_index), ("active", 0))
+
+        done = SimpleNamespace(ok=True, action=action, need_key="work_on_goals")
+        plan, system = one_step_plan()
+        self.assertEqual(system.evaluate_step(experience("chop wood", "follow", 50, 50),
+                                              plan_evidence({}, None, done, "Forest", {})), "step_completed")
+        self.assertEqual(plan.status, "completed")
+
+        # The described world reports no outcome: the old rule stands.
+        described = plan_evidence({}, None, None, "Jenbina's House", {})
+        self.assertIsNone(described.world_ok)
+        plan, system = one_step_plan()
+        self.assertEqual(system.evaluate_step(experience("chop wood", "follow", 50, 50), described),
+                         "step_completed")
+
     def test_finishing_reaches_a_short_term_goal_and_advances_a_longer_one(self):
         goals = GoalSystem(MagicMock())
         short = Goal("Eat well", "short_term", ["hunger"], [])

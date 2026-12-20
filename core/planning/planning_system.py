@@ -15,7 +15,8 @@ How a step is judged (``evaluate_step``):
   (and she is at the destination), not when satisfaction merely did not drop.
 * Without structure (or without evidence) the decision's ``plan_step`` claim,
   else the text hint, decides as before, and a followed step is completed
-  when overall satisfaction did not drop.
+  when overall satisfaction did not drop and, when a real world reported an
+  outcome (``StepEvidence.world_ok``), the world says the action happened.
 
 A step she did not follow is a deferral with a reason from ``DEFER_REASONS``.
 An ``urgent_need`` deferral confirmed by her needs (``urgent_needs``, and
@@ -128,12 +129,15 @@ class StepEvidence:
     only what the bridge says happened). ``location``: where she is after
     acting. ``defer_reason``: the decision's reason for setting the step
     aside. ``urgent``: her urgent needs when she decided (``urgent_needs``).
+    ``world_ok``: in a real world, whether the world says the action
+    happened; ``None`` in the described world (no world reports an outcome).
     """
     attempted_key: Optional[str] = None
     credited_key: Optional[str] = None
     location: Optional[str] = None
     defer_reason: Optional[str] = None
     urgent: Dict[str, float] = field(default_factory=dict)
+    world_ok: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +600,8 @@ class PlanningSystem:
                     step.action_category is None or evidence.credited_key == step.action_category)
             else:
                 sat_delta = experience.overall_satisfaction_after - experience.overall_satisfaction_before
-                done = sat_delta >= 0
+                # In a real world only what the world says happened completes it.
+                done = sat_delta >= 0 and (evidence is None or evidence.world_ok is not False)
             if done:
                 plan.advance()
                 status = "step_completed"
