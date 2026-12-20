@@ -122,11 +122,26 @@ def record_plan_step(log: EventLog, step_result: Optional[str], goal_description
 
 
 def record_replan(log: EventLog, plan) -> Optional[TimelineEvent]:
-    """A replanned goal with its new first step."""
+    """A replanned goal with the step she now works on.
+
+    A replan keeps the completed steps at the start of the plan, so the step
+    named is the plan's current one (else the first one not completed), never
+    one she already did.
+    """
     if plan is None:
         return None
-    first_step = plan.steps[0].description if getattr(plan, "steps", None) else ""
-    return log.record(make_plan("replanned", plan.goal_description, first_step))
+    return log.record(make_plan("replanned", plan.goal_description, next_step_description(plan)))
+
+
+def next_step_description(plan) -> str:
+    """The description of the step ``plan`` is at: its current step, else the
+    first step not completed; "" when there is none."""
+    current = getattr(plan, "get_current_step", None)
+    step = current() if callable(current) else None
+    if step is None:
+        step = next((s for s in getattr(plan, "steps", None) or []
+                     if getattr(s, "status", None) != "completed"), None)
+    return getattr(step, "description", "") if step is not None else ""
 
 
 def record_plan_finished(log: EventLog, plan) -> TimelineEvent:

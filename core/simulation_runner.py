@@ -45,6 +45,7 @@ from core.timeline import (
     record_thought,
     snapshot_goals,
 )
+from core.timeline.recording import next_step_description
 
 
 # ---------------------------------------------------------------------------
@@ -1119,7 +1120,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             if replan_result is not None:
                 record_replan(event_log, replan_result)
                 print(f"  Replanned: {replan_result.goal_description}")
-                print(f"  New first step: {replan_result.steps[0].description}")
+                print(f"  Next step: {next_step_description(replan_result)}")
 
             if person.goal_system is not None:
                 for idx, goal in enumerate(person.goal_system.goals):
