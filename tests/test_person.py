@@ -336,11 +336,20 @@ class TestPerson(unittest.TestCase):
         
         self.assertEqual(stats["total_conversations"], 2)
         self.assertEqual(stats["total_messages"], 5)
-        self.assertEqual(len(stats["most_active_conversations"]), 2)
-        
-        # Bob should be more active (3 messages vs 2)
-        self.assertEqual(stats["most_active_conversations"][0]["outsider"], "Bob")
-        self.assertEqual(stats["most_active_conversations"][0]["message_count"], 3)
+        # Nobody is named or counted one by one.
+        self.assertNotIn("most_active_conversations", stats)
+        self.assertNotIn("Alice", str(stats))
+        self.assertNotIn("Bob", str(stats))
+
+        # Told to Bob: his own count, and the other person only as a number.
+        # With one other person a total would give Alice's count away.
+        bob = self.person.get_communication_stats(partner="Bob")
+        self.assertEqual(bob, {"total_conversations": 2, "other_people": 1, "messages_with_you": 3})
+        self.person.receive_message("Carol", "Hi")
+        bob = self.person.get_communication_stats(partner="Bob")
+        self.assertEqual((bob["other_people"], bob["total_messages"]), (2, 6))
+        self.assertNotIn("Alice", str(bob))
+        self.assertNotIn("Carol", str(bob))
     
     def test_get_current_state(self):
         """Test getting current state"""
@@ -394,8 +403,7 @@ class TestPerson(unittest.TestCase):
         stats = self.person.get_communication_stats()
         self.assertEqual(stats["total_conversations"], 1)
         self.assertEqual(stats["total_messages"], 5)
-        self.assertEqual(stats["most_active_conversations"][0]["outsider"], "Alice")
-        self.assertEqual(stats["most_active_conversations"][0]["message_count"], 5)
+        self.assertEqual(self.person.get_communication_stats(partner="Alice")["messages_with_you"], 5)
 
 
 class TestPersonSerializeConversations(unittest.TestCase):

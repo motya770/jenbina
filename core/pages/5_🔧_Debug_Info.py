@@ -6,12 +6,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import streamlit as st
 from core.ui.pixel_theme import inject_pixel_css
+from core.ui.admin import is_admin
 from core.ui.shared_init import get_host, require_auth
 
 st.set_page_config(page_title="Jenbina — Debug Info", page_icon="🔧", layout="wide")
 inject_pixel_css()
 
 if not require_auth():
+    st.stop()
+
+# The debug information shows other people's names and her internal state: admin only.
+if not is_admin():
+    st.info("This page is only available to the admin.")
     st.stop()
 
 st.title("🔧 Debug Info")

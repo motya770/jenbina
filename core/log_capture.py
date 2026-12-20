@@ -1,11 +1,16 @@
 """Capture stdout/stderr to session state while preserving console output."""
 import sys
 import io
+from collections import deque
 from datetime import datetime
 
-# Module-level list shared across all sessions in this process.
-# StreamCapture always writes here; install_capture() syncs it into session state.
-_global_logs: list = []
+# How many lines the process keeps; older ones are dropped.
+MAX_LOG_ENTRIES = 2000
+
+# Module-level buffer shared across all sessions in this process (the Console
+# page is admin-only). StreamCapture always writes here; install_capture()
+# copies it into session state.
+_global_logs: deque = deque(maxlen=MAX_LOG_ENTRIES)
 
 
 class StreamCapture(io.TextIOBase):
@@ -43,7 +48,18 @@ if not isinstance(sys.stderr, StreamCapture):
 
 
 def install_capture():
-    """Sync the global log buffer into session state. Call on every page load."""
+    """Copy the global log buffer into session state. Call on every page load."""
     import streamlit as st
-    # Point session state at the shared list so the Console page can read it
-    st.session_state.console_logs = _global_logs
+    # A list snapshot: other threads keep appending to the deque while the
+    # Console page iterates over it.
+    st.session_state.console_logs = snapshot()
+
+
+def snapshot() -> list:
+    """The captured lines, oldest first, as a list."""
+    for _ in range(3):
+        try:
+            return list(_global_logs)
+        except RuntimeError:  # appended to while being copied
+            continue
+    return []

@@ -5,7 +5,6 @@ Use this if you encounter collection conflicts or want to start fresh
 """
 
 import os
-import shutil
 import chromadb
 from chromadb.config import Settings
 
@@ -46,18 +45,11 @@ def clear_chromadb():
         
     except Exception as e:
         print(f"⚠️  Error connecting to database: {e}")
-        print("Attempting to delete database directory...")
-    
-    # Delete the entire database directory
-    if os.path.exists(db_path):
-        try:
-            shutil.rmtree(db_path)
-            print(f"✅ Deleted database directory: {db_path}")
-        except Exception as e:
-            print(f"❌ Failed to delete database directory: {e}")
-    else:
-        print(f"ℹ️  Database directory does not exist: {db_path}")
-    
+        # Never delete the directory itself: it also holds users.db (accounts,
+        # conversations and her saved state).
+        print(f"Nothing deleted. Check {db_path} by hand.")
+        return
+
     # Create fresh database
     try:
         client = chromadb.PersistentClient(

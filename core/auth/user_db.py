@@ -216,6 +216,29 @@ class UserDatabase:
         finally:
             conn.close()
 
+    def count_recent_messages(
+        self,
+        user_id: int,
+        message_types: tuple[str, ...] = ("user_message",),
+        hours: int = 24,
+    ) -> int:
+        """How many messages of these types the user stored in the last ``hours``."""
+        if not message_types:
+            return 0
+        placeholders = ", ".join("?" for _ in message_types)
+        conn = self._get_conn()
+        try:
+            row = conn.execute(
+                f"""SELECT COUNT(*) FROM conversations
+                    WHERE user_id = ?
+                      AND message_type IN ({placeholders})
+                      AND created_at >= datetime('now', ?)""",
+                (user_id, *message_types, f"-{int(hours)} hours"),
+            ).fetchone()
+            return int(row[0])
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------
     # Admin queries
     # ------------------------------------------------------------------

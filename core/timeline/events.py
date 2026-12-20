@@ -20,7 +20,9 @@ MOVE = "move"
 SLEEP = "sleep"
 WAKE = "wake"
 GAP = "gap"
-KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP)
+BODY = "body"
+SURPRISE = "surprise"
+KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP, BODY, SURPRISE)
 
 ACTION_TITLE_LIMIT = 90
 MOOD_MIN_DELTA = 1.0
@@ -97,12 +99,15 @@ def make_thought(mode: str, text: str) -> TimelineEvent:
 
 def make_action(action: str, reasoning: str, lessons, satisfaction_before: float,
                 satisfaction_after: float, location: str, time_of_day: str,
-                weather: str, temperature: float, outcome: str = "") -> TimelineEvent:
+                weather: str, temperature: float, outcome: str = "",
+                held_back: bool = False) -> TimelineEvent:
     if isinstance(lessons, str):
         lessons_list = [lessons] if lessons.strip() else []
     else:
         lessons_list = [str(item) for item in (lessons or [])]
-    title = "Jenbina decided to " + shorten(str(action or "").lower(), ACTION_TITLE_LIMIT)
+    # An action she chose and then did not take (it failed her safety check).
+    lead = "Jenbina held back from " if held_back else "Jenbina decided to "
+    title = lead + shorten(str(action or "").lower(), ACTION_TITLE_LIMIT)
     detail = {
         "action": action,
         "reasoning": reasoning or "",
@@ -115,8 +120,10 @@ def make_action(action: str, reasoning: str, lessons, satisfaction_before: float
         "temperature": temperature,
     }
     if outcome:
-        # Only a real world reports what actually happened.
+        # A real world reports what actually happened; holding back says why.
         detail["outcome"] = str(outcome)
+    if held_back:
+        detail["held_back"] = True
     return TimelineEvent(ACTION, title, detail)
 
 
@@ -149,8 +156,10 @@ def make_plan(event: str, goal: str, step: str) -> TimelineEvent:
         title = f"Replanned: {goal}, first step {step}"
     elif event == "completed":
         title = f"Plan finished: {goal}"
+    elif event == "suspended":
+        title = "Plan step set aside for an urgent need"
     else:
-        title = "Plan step skipped for an urgent need"
+        title = "Plan step set aside"
     return TimelineEvent(PLAN, title, {"event": event, "goal": goal, "step": step})
 
 
@@ -159,13 +168,65 @@ def make_move(src: str, dst: str) -> TimelineEvent:
 
 
 def make_sleep(reason: str) -> TimelineEvent:
-    return TimelineEvent(SLEEP, "Fell asleep", {"reason": reason})
+    title = "Collapsed from exhaustion" if reason == "collapsed" else "Fell asleep"
+    return TimelineEvent(SLEEP, title, {"reason": reason})
 
 
 def make_wake(slept: timedelta, reason: str) -> TimelineEvent:
     prefix = "Woken by a message after" if reason == "message" else "Woke after"
     return TimelineEvent(WAKE, f"{prefix} {format_duration(slept)}", {
         "reason": reason, "seconds": slept.total_seconds(),
+    })
+
+
+# What her body's conditions read like when they begin and when they end.
+_BODY_TITLES = {
+    ("deprived", True): "Going without {needs} began to cost her health",
+    ("deprived", False): "Her body is no longer going without; her health can recover",
+    ("weak", True): "Became weak: her health is failing",
+    ("weak", False): "Recovered her strength",
+}
+
+
+def make_body(condition: str, started: bool, needs=(), health: float | None = None) -> TimelineEvent:
+    """A consequence of unmet needs beginning (``started``) or ending."""
+    words = [str(name).replace("_", " ") for name in needs] or ["what she needs"]
+    listed = words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+    template = _BODY_TITLES.get((condition, started), "Her body changed")
+    detail = {"condition": condition, "started": started, "needs": list(needs)}
+    if health is not None:
+        detail["health"] = round(float(health), 1)
+    return TimelineEvent(BODY, template.format(needs=listed), detail)
+
+
+def _needs_words(needs) -> str:
+    words = [str(name).replace("_", " ") for name in needs or ()]
+    if not words:
+        return ""
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def make_surprise(action: str, expected, improved, missed, performed: bool, held: bool,
+                  chance: float, surprise: float) -> TimelineEvent:
+    """An outcome of her own action that differed from what she expected."""
+    what = shorten(str(action or "").lower().rstrip("."), ACTION_TITLE_LIMIT - 30)
+    if not performed:
+        title = f"Surprised: {what} did not happen"
+    elif not held and missed:
+        title = f"Surprised: {what} did nothing for {_needs_words(missed)}"
+    elif not held:
+        title = f"Surprised: {what} did not work as expected"
+    else:
+        title = f"Surprised by how {what} turned out"
+    return TimelineEvent(SURPRISE, title, {
+        "action": str(action or ""),
+        "expected": list(expected or ()),
+        "improved": list(improved or ()),
+        "missed": list(missed or ()),
+        "performed": bool(performed),
+        "held": bool(held),
+        "chance": round(float(chance), 3),
+        "surprise": round(float(surprise), 3),
     })
 
 

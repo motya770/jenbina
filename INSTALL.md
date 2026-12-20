@@ -1,193 +1,75 @@
 # Jenbina Installation Guide
 
-This guide provides detailed step-by-step instructions to install and run Jenbina on your local machine.
+The short version is the [Quick Start in README.md](README.md#quick-start). This page adds the details.
 
 ## Prerequisites
 
-Before starting, ensure you have the following installed:
-
-- **Python 3.10 or higher**
-- **Git** (for cloning the repository)
+- **Python 3.10 or newer** (CI tests 3.10 and 3.13)
+- **Git**
 - **An OpenAI API key**
-- **Neo4j Database** (optional, for advanced relationship tracking)
+- **Google OAuth credentials** for the app's sign-in (see Step 3), unless you only run `run_heartbeat.py`
+- For the Minecraft world only: **Java 21+** and **Node 18+** (see [minecraft/README.md](minecraft/README.md))
 
-## Step 1: Clone the Repository
+Neo4j is not needed. The hybrid memory code in `core/memory/` can use it, but nothing on the live path starts it; her memory lives in ChromaDB and SQLite under `jenbina_memory/`.
+
+## Step 1: Clone and install
 
 ```bash
 git clone https://github.com/motya770/jenbina
 cd jenbina
-```
-
-## Step 2: Set Up Python Environment
-
-### Create Virtual Environment
-```bash
 python3 -m venv .venv
-```
-
-### Activate Virtual Environment
-
-**macOS/Linux:**
-```bash
-source .venv/bin/activate
-```
-
-**Windows:**
-```bash
-.venv\Scripts\activate
-```
-
-### Install Dependencies
-```bash
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-## Step 3: Install Neo4j (Optional)
+## Step 2: Settings
 
-For advanced relationship tracking and graph-based memory, you can install Neo4j:
+Copy `.env.example` to `.env` and fill in at least `OPENAI_API_KEY`. Every setting is an environment variable; the full list with defaults is in [README.md, Settings](README.md#settings) and in CLAUDE.md's Environment Variables table.
 
-### Using Docker (Recommended)
-```bash
-docker run \
-    --name neo4j \
-    -p 7474:7474 -p 7687:7687 \
-    -e NEO4J_AUTH=neo4j/password \
-    -e NEO4J_PLUGINS='["apoc"]' \
-    -v neo4j_data:/data \
-    -v neo4j_logs:/logs \
-    neo4j:5.17.0
-```
+`run_heartbeat.py` reads `.env` from the project root. The Streamlit app reads only the environment it is started with, so export the variables (or `set -a; source .env; set +a`) before starting it.
 
-### Using Neo4j Desktop
-1. Download Neo4j Desktop from [https://neo4j.com/download/](https://neo4j.com/download/)
-2. Install and create a new project
-3. Create a new database with password "password"
-4. Start the database
+LangSmith tracing is optional (`LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` in `.env.example`).
 
-### Verify Neo4j Installation
-- **Browser**: http://localhost:7474 (username: neo4j, password: password)
-- **Bolt**: bolt://localhost:7687
+## Step 3: Sign-in for the app
 
-**Note**: The application will work without Neo4j, but graph-based relationship tracking will be disabled.
+The app signs people in with Google. Provide the OAuth client either as `.google_credentials.json` in the project root or as the JSON text in `GOOGLE_CREDENTIALS_JSON`. Set `REDIRECT_URI` to the app's public URL in production (default `http://localhost:8501`).
 
-## Step 4: Configure Environment Variables
+## Step 4: Run her
 
-Set your OpenAI API key (required):
+Run everything from the project root; her data goes to `./jenbina_memory/`.
 
 ```bash
-export OPENAI_API_KEY="your_openai_api_key_here"
+streamlit run core/app.py         # the app; her heart beats while it runs (or: python run_app.py)
+python run_heartbeat.py           # or host her without a UI
+python run_heartbeat.py --once    # take one beat and exit
 ```
 
-Optional environment variables for debugging:
+Only one process can host her at a time: stop the app before starting `run_heartbeat.py`, and the other way round. Open http://localhost:8501 for the app.
+
+To move her into the Minecraft world, set `JENBINA_WORLD=minecraft` after the one-time setup in [README.md, In Minecraft](README.md#in-minecraft) and [minecraft/README.md](minecraft/README.md).
+
+## Step 5: Check the install
 
 ```bash
-export LANGSMITH_TRACING="true"
-export LANGSMITH_ENDPOINT="https://api.smith.langchain.com"
-export LANGSMITH_API_KEY="your_key_here"
-export LANGSMITH_PROJECT="jenbina"
+mkdir -p tests/jenbina_memory
+python -m pytest tests/test_*.py -q
 ```
 
-## Step 5: Start the Application
-
-### Navigate to Core Directory
-```bash
-cd core
-```
-
-### Launch Streamlit App
-```bash
-streamlit run app.py
-```
-
-### Access the Application
-- **Local URL**: http://localhost:8501
-- **Network URL**: http://your-ip:8501 (for access from other devices on your network)
-
-## Step 6: Verify Installation
-
-1. **Test the Application**:
-   - Open your browser and go to http://localhost:8501
-   - You should see the Jenbina interface with a chat window
-   - Try sending a message to verify the LLM is responding
+The unit tests need no API key or database.
 
 ## Troubleshooting
 
-### Common Issues
+- **Vector memory errors mentioning `enable_truncation`**: `tokenizers` 1.x is installed. `pip install -r requirements.txt` pins `tokenizers<1`; reinstall from it.
+- **"No Google credentials found"**: see Step 3.
+- **"Jenbina is already living in another process"**: another app or `run_heartbeat.py` is hosting her; stop it.
+- **Port 8501 in use**: `streamlit run core/app.py --server.port 8502`.
+- **LLM not responding**: check `OPENAI_API_KEY` and your OpenAI credits; each call times out after `JENBINA_LLM_TIMEOUT_SECONDS` (default 60).
 
-#### 1. "ModuleNotFoundError: No module named 'chromadb'"
-- Ensure you're in the virtual environment
-- Run `pip install -r requirements.txt` again
-- Check that `chromadb` is in requirements.txt
+## Clearing her memory
 
-#### 2. "Connection refused" when starting Streamlit
-- Check if port 8501 is already in use
-- Kill existing processes: `pkill -f streamlit`
-- Try a different port: `streamlit run app.py --server.port 8502`
-
-#### 3. LLM not responding
-- Verify your `OPENAI_API_KEY` is set correctly
-- Check your OpenAI account has available credits
-
-#### 4. Memory issues
-- Ensure you have at least 4GB of RAM available
-- Close other memory-intensive applications
-
-### Performance Optimization
-
-#### For Better Performance:
-1. **Use SSD storage** for faster database access
-2. **Close unnecessary applications** while running Jenbina
-
-#### For Development:
-1. **Enable LangSmith tracing** for debugging
-2. **Set up API keys** for external services (Eventbrite, Yelp, etc.)
-
-## API Keys (Optional)
-
-For enhanced features like real-time events and venue information, you can add API keys to `core/environment_simulator.py`:
-
-```python
-api_keys = {
-    'eventbrite': 'your_eventbrite_token',
-    'ticketmaster': 'your_ticketmaster_key',
-    'yelp': 'your_yelp_token',
-    'google_places': 'your_google_places_key'
-}
+```bash
+python clear_memory.py      # empty the conversation memory collection
+python clear_chromadb.py    # delete every ChromaDB collection
 ```
 
-**Note**: The application works without these keys, but some features will use fallback data.
-
-## Stopping the Application
-
-1. **Stop Streamlit**: Press `Ctrl+C` in the terminal running Streamlit
-
-## Uninstalling
-
-To completely remove Jenbina:
-
-1. **Delete the repository**:
-   ```bash
-   cd ..
-   rm -rf jenbina
-   ```
-
-2. **Remove Python virtual environment**:
-   ```bash
-   deactivate  # if virtual environment is active
-   rm -rf .venv
-   ```
-
-## Support
-
-If you encounter issues not covered in this guide:
-
-1. Check the [GitHub Issues](https://github.com/yourusername/jenbina/issues)
-2. Join our [Discord Community](https://discord.gg/e6sRPpyc)
-3. Review the main [README.md](README.md) for additional information
-
-## System Requirements Summary
-
-- **OS**: macOS 10.14+, Ubuntu 18.04+, Windows 10+
-- **Python**: 3.8+
-- **RAM**: 4GB minimum, 8GB recommended
-- **Network**: Internet connection (for OpenAI API calls)
+Both act on ChromaDB in `./jenbina_memory/` relative to the current directory, leave `users.db` alone, and cannot be undone.

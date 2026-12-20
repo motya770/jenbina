@@ -3,6 +3,7 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime
 import json
 import hashlib
+import logging
 import os
 import chromadb
 from chromadb.config import Settings
@@ -17,6 +18,20 @@ try:
 except ImportError:
     OPENAI_AVAILABLE = False
     print("Warning: langchain_openai not installed, using simple embeddings")
+
+logger = logging.getLogger(__name__)
+
+COLLECTION_NAME = "jenbina_conversations_v2"
+
+# What ``ChromaMemoryManager.status`` can be.
+STATUS_PERSISTENT = "persistent"   # memories are on disk and survive a restart
+STATUS_IN_MEMORY = "in_memory"     # the disk store failed: memories last until the process ends
+STATUS_UNAVAILABLE = "unavailable" # no store at all: nothing is remembered or recalled
+
+# Message types never recalled into a prompt. The value is
+# ``core.interaction.guardrails.BLOCKED_MESSAGE_TYPE`` (not imported here: the
+# interaction package imports this module).
+EXCLUDED_MESSAGE_TYPES = ("blocked_message",)
 
 
 def parse_basic_needs_from_json(needs_json_str):
@@ -65,6 +80,14 @@ class SimpleEmbeddings:
 
 
 class ChromaMemoryManager:
+    # Defaults until ``_initialize_vector_store`` decides.
+    _status = STATUS_UNAVAILABLE
+    _status_reason = "the vector store has not been opened"
+    _failed_writes = 0
+    # (text, embedding) of the last text embedded, so the message stored for a
+    # turn is not embedded a second time when it is used to recall memories.
+    _last_embedding = None
+
     def __init__(self, embeddings_provider: str = "openai"):
         """
         Initialize Chroma-based memory manager
@@ -98,91 +121,81 @@ class ChromaMemoryManager:
         )
         self._initialize_vector_store()
 
-    def _initialize_vector_store(self):
-        """Initialize or load the Chroma vector store"""
-        # Use a collection name that includes the embedding type to avoid dimension conflicts
-        collection_name = "jenbina_conversations_v2"  # New collection for OpenAI embeddings
+    @property
+    def status(self) -> str:
+        """``persistent``, ``in_memory`` or ``unavailable``."""
+        return self._status
 
-        # Try persistent client first
+    @property
+    def status_reason(self) -> str:
+        """Why the store is in its current state (never message content)."""
+        return self._status_reason
+
+    def _degrade(self, status: str, reason: str) -> None:
+        """Record a degraded store and say so once, loudly, without content."""
+        self._status = status
+        self._status_reason = reason
+        logger.warning("Conversation memory is %s: %s", status, reason)
+
+    def _initialize_vector_store(self):
+        """Open the Chroma store on disk; fall back to memory, then to none.
+
+        A fallback is never silent: ``status`` and ``status_reason`` say what
+        happened and one warning is logged. Nothing here raises, so the chat
+        keeps working without recalled memories.
+        """
+        self.client = None
+        self.collection = None
         try:
-            # Initialize ChromaDB client
-            self.client = chromadb.PersistentClient(
+            client = chromadb.PersistentClient(
                 path=self.vector_store_path,
                 settings=Settings(
                     anonymized_telemetry=False,
                     allow_reset=True
                 )
             )
-
-            # Try to delete old collection with wrong dimensions
+            # The first collection used embeddings of another dimension.
             try:
-                self.client.delete_collection("jenbina_conversations")
+                client.delete_collection("jenbina_conversations")
                 print("Deleted old collection with incompatible embedding dimensions")
-            except:
+            except Exception:
                 pass  # Old collection doesn't exist, that's fine
-
-            # Get or create collection
-            try:
-                self.collection = self.client.get_collection(collection_name)
-                print(f"Loaded existing collection from {self.vector_store_path}")
-                return  # Success, exit early
-            except Exception as collection_error:
-                error_msg = str(collection_error).lower()
-                if "already exists" in error_msg:
-                    # Collection exists but there was an issue getting it, try to get it again
-                    try:
-                        self.collection = self.client.get_collection(collection_name)
-                        print(f"Retrieved existing collection from {self.vector_store_path}")
-                        return  # Success, exit early
-                    except Exception as retry_error:
-                        print(f"Failed to retrieve existing collection: {retry_error}")
-                        # If we still can't get it, try to delete and recreate
-                        try:
-                            self.client.delete_collection(collection_name)
-                            self.collection = self.client.create_collection(collection_name)
-                            print(f"Recreated collection at {self.vector_store_path}")
-                            return  # Success, exit early
-                        except Exception as recreate_error:
-                            print(f"Failed to recreate collection: {recreate_error}")
-                            # Continue to fallback
-                elif "not found" in error_msg or "does not exist" in error_msg:
-                    # Collection doesn't exist, create it
-                    try:
-                        self.collection = self.client.create_collection(collection_name)
-                        print(f"Created new collection at {self.vector_store_path}")
-                        return  # Success, exit early
-                    except Exception as create_error:
-                        print(f"Failed to create collection: {create_error}")
-                        # Continue to fallback
-                else:
-                    print(f"Unknown collection error: {collection_error}")
-                    # Continue to fallback
-
+            self.collection = client.get_or_create_collection(COLLECTION_NAME)
+            self.client = client
+            self._status = STATUS_PERSISTENT
+            self._status_reason = f"stored on disk at {self.vector_store_path}"
+            print(f"Opened conversation memory at {self.vector_store_path}")
+            return
         except Exception as e:
-            print(f"Error initializing persistent vector store: {e}")
-            # Continue to fallback
+            persistent_error = type(e).__name__
 
-        # Fallback to in-memory client
-        print("Falling back to in-memory ChromaDB client...")
         try:
-            self.client = chromadb.Client()
-            # Try to get existing collection first
-            try:
-                self.collection = self.client.get_collection(collection_name)
-                print("Using existing in-memory collection")
-            except:
-                self.collection = self.client.create_collection(collection_name)
-                print("Created new in-memory collection")
-        except Exception as fallback_error:
-            print(f"In-memory fallback failed: {fallback_error}")
-            # Last resort: create a new client and collection
-            try:
-                self.client = chromadb.Client()
-                self.collection = self.client.create_collection(collection_name)
-                print("Created new fallback collection")
-            except Exception as final_error:
-                print(f"Final fallback failed: {final_error}")
-                raise final_error
+            client = chromadb.Client()
+            self.collection = client.get_or_create_collection(COLLECTION_NAME)
+            self.client = client
+            self._degrade(
+                STATUS_IN_MEMORY,
+                f"the store at {self.vector_store_path} could not be opened "
+                f"({persistent_error}); memories will be lost when the process stops",
+            )
+        except Exception as e:
+            self.client = None
+            self.collection = None
+            self._degrade(
+                STATUS_UNAVAILABLE,
+                f"the store at {self.vector_store_path} could not be opened "
+                f"({persistent_error}) and no in-memory store either "
+                f"({type(e).__name__}); nothing is remembered",
+            )
+
+    def _embed(self, text: str) -> List[float]:
+        """Embed ``text``, reusing the last result when the text is the same."""
+        last = self._last_embedding
+        if last is not None and last[0] == text:
+            return last[1]
+        embedding = self.embeddings.embed_query(text)
+        self._last_embedding = (text, embedding)
+        return embedding
 
     def _generate_embedding_id(self, person_name: str, content: str, timestamp: datetime) -> str:
         """Generate a unique ID for the embedding"""
@@ -206,12 +219,14 @@ class ChromaMemoryManager:
         Returns:
             embedding_id: Unique ID of the stored embedding
         """
+        if self.collection is None:
+            return None
         try:
             timestamp = datetime.now()
             embedding_id = self._generate_embedding_id(person_name, message_content, timestamp)
 
             # Generate embedding
-            embedding = self.embeddings.embed_query(message_content)
+            embedding = self._embed(message_content)
 
             # Set default sender and receiver names
             if sender_name is None:
@@ -223,19 +238,7 @@ class ChromaMemoryManager:
             if not sender_name:
                 raise ValueError("Sender name is required")
 
-            # DEBUG: Print the exact parameters being used
-            print(
-                f"🔍 STORE DEBUG: person_name='{person_name}', sender='{sender_name}', receiver='{receiver_name}', message_type='{message_type}', content='{message_content[:30]}...'")
-
-            # Prepare metadata - ensure all values are serializable
-            doc_metadata = {
-                "sender_name": sender_name,
-                "receiver_name": receiver_name,
-                "message_type": message_type,
-                "timestamp": timestamp.isoformat(),
-                "embedding_id": embedding_id,
-            }
-
+            doc_metadata = {}
             # Add metadata with type checking
             if metadata:
                 for key, value in metadata.items():
@@ -245,8 +248,15 @@ class ChromaMemoryManager:
                         # Convert complex objects to strings
                         doc_metadata[key] = str(value)[:500]  # Truncate if too long
 
-            # DEBUG: Print the final metadata being stored
-            print(f"🔍 STORE DEBUG: Final doc_metadata['sender_name']='{doc_metadata['sender_name']}'")
+            # The keys recall filters on are set last, so caller metadata can
+            # never file a message under another person.
+            doc_metadata.update({
+                "sender_name": sender_name,
+                "receiver_name": receiver_name,
+                "message_type": message_type,
+                "timestamp": timestamp.isoformat(),
+                "embedding_id": embedding_id,
+            })
 
             # Add to Chroma collection
             self.collection.add(
@@ -256,34 +266,26 @@ class ChromaMemoryManager:
                 ids=[embedding_id]
             )
 
-            print(f"Stored conversation for {person_name}: {message_content[:50]}...")
+            print(f"Stored {message_type} ({len(message_content)} chars) as {embedding_id}")
             return embedding_id
 
         except Exception as e:
-            print(f"Error storing conversation: {e}")
-            import traceback
-            traceback.print_exc()
+            self._failed_writes += 1
+            if self._failed_writes == 1:
+                logger.warning(
+                    "Storing a conversation memory failed (%s); this message will not be "
+                    "recalled later. Further failures are counted in get_memory_stats().",
+                    type(e).__name__,
+                )
             return None
 
     def debug_collection_contents(self, person_name: str = None):
-        """Debug method to inspect what's actually in the collection"""
+        """Print document counts (never content, senders or receivers)."""
         try:
-            print(f"🔍 DEBUG: Inspecting collection contents...")
-
-            # Get all documents without any filter first
             all_results = self.collection.get()
-            print(f"🔍 DEBUG: Total documents in collection: {len(all_results['documents'])}")
+            print(f"Memory collection holds {len(all_results['documents'])} documents")
 
-            # Show all documents
-            for i, (doc, metadata) in enumerate(zip(all_results['documents'], all_results['metadatas'])):
-                sender = metadata.get('sender_name', 'Unknown') if metadata else 'Unknown'
-                receiver = metadata.get('receiver_name', 'Unknown') if metadata else 'Unknown'
-                msg_type = metadata.get('message_type', 'Unknown') if metadata else 'Unknown'
-                timestamp = metadata.get('timestamp', 'Unknown') if metadata else 'Unknown'
-                print(
-                    f"🔍 DEBUG: Doc {i}: Sender={sender}->Receiver={receiver}, Type={msg_type}, Time={timestamp}, Content={doc[:50]}...")
-
-            # If person_name specified, show filtered results
+            # If person_name specified, count that person's documents too
             if person_name:
                 # Filter by sender_name or receiver_name containing the person_name
                 filtered_results = self.collection.get(
@@ -294,94 +296,91 @@ class ChromaMemoryManager:
                         ]
                     }
                 )
-                print(f"🔍 DEBUG: Documents involving {person_name}: {len(filtered_results['documents'])}")
-                for i, (doc, metadata) in enumerate(zip(filtered_results['documents'], filtered_results['metadatas'])):
-                    sender = metadata.get('sender_name', 'Unknown') if metadata else 'Unknown'
-                    receiver = metadata.get('receiver_name', 'Unknown') if metadata else 'Unknown'
-                    msg_type = metadata.get('message_type', 'Unknown') if metadata else 'Unknown'
-                    timestamp = metadata.get('timestamp', 'Unknown') if metadata else 'Unknown'
-                    print(
-                        f"🔍 DEBUG: Filtered Doc {i}: Sender={sender}->Receiver={receiver}, Type={msg_type}, Time={timestamp}, Content={doc[:50]}...")
+                print(f"Of which {len(filtered_results['documents'])} involve the given person")
 
         except Exception as e:
             print(f"Error debugging collection: {e}")
             import traceback
             traceback.print_exc()
 
+    @staticmethod
+    def _person_filter(person_name: str) -> Dict[str, Any]:
+        """Chroma ``where`` for the documents that involve ``person_name``."""
+        return {
+            "$or": [
+                {"sender_name": person_name},
+                {"receiver_name": person_name}
+            ]
+        }
+
     def retrieve_relevant_context(self, person_name: str, current_message: str,
-                                  top_k: int = 5) -> List[Dict[str, Any]]:
+                                  top_k: int = 5,
+                                  exclude_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """
-        Retrieve recent conversation context for a person (all recent messages)
+        Recall the stored messages with this person most similar to ``current_message``
+
+        Only documents whose sender or receiver is exactly ``person_name`` are
+        searched (and every result is checked again), so one person's messages
+        are never recalled for another. Blocked messages are never recalled.
 
         Args:
-            person_name: Name of the person
-            current_message: Current message (not used for retrieval, just for compatibility)
-            top_k: Number of recent documents to retrieve
+            person_name: The person's memory key (``user_<id>``)
+            current_message: The message to find related memories for
+            top_k: How many memories to return at most
+            exclude_ids: Embedding ids to leave out, such as the message just
+                stored for this turn
 
         Returns:
-            List of recent context documents with parsed BasicNeeds
+            Up to ``top_k`` dicts, most similar first, each with ``id``,
+            ``content``, ``metadata`` (including ``timestamp``) and
+            ``relevance_score`` (``1 / (1 + distance)``, higher is closer).
         """
+        if self.collection is None or top_k <= 0 or not current_message:
+            return []
+        excluded = set(exclude_ids or ())
         try:
-            # Debug: First let's see what's in the collection
-            self.debug_collection_contents(person_name)
-
-            # Get recent documents for this person (no semantic search, just chronological)
-            # First, let's see how many documents exist for this person
-            all_results = self.collection.get(
+            results = self.collection.query(
+                query_embeddings=[self._embed(current_message)],
+                n_results=top_k + len(excluded),
                 where={
-                    "$or": [
-                        {"sender_name": person_name},
-                        {"receiver_name": person_name}
-                    ]
-                }
-            )
-            print(f"🔍 Debug: Total documents involving {person_name}: {len(all_results['documents'])}")
-
-            # Now get the recent ones with a higher limit
-            results = self.collection.get(
-                where={
-                    "$or": [
-                        {"sender_name": person_name},
-                        {"receiver_name": person_name}
+                    "$and": [
+                        self._person_filter(person_name),
+                        {"message_type": {"$nin": list(EXCLUDED_MESSAGE_TYPES)}},
                     ]
                 },
-                limit=top_k * 5  # Increase limit to make sure we get enough
+                include=["documents", "metadatas", "distances"],
             )
-
-            print(f"🔍 Debug: Found {len(results['documents'])} total documents for {person_name}")
-
-            # Format and sort results by timestamp
-            recent_context = []
-            for i, (doc, metadata) in enumerate(zip(results['documents'], results['metadatas'])):
-                if metadata:
-                    print(f"🔍 Debug: Document {i}: {doc[:50]}... | Timestamp: {metadata.get('timestamp', 'N/A')}")
-
-                    # Parse BasicNeeds JSON if present
-                    if "basic_needs_json" in metadata:
-                        metadata["basic_needs"] = parse_basic_needs_from_json(metadata["basic_needs_json"])
-
-                    recent_context.append({
-                        "content": doc,
-                        "metadata": metadata,
-                        "relevance_score": 1.0  # All recent messages are equally relevant
-                    })
-
-            print(f"🔍 Debug: Processed {len(recent_context)} documents")
-
-            # Sort by timestamp (most recent first) and take top_k
-            recent_context.sort(
-                key=lambda x: x["metadata"]["timestamp"],
-                reverse=True
-            )
-
-            print(f"Retrieved {len(recent_context[:top_k])} recent contexts for {person_name}")
-            return recent_context[:top_k]
-
         except Exception as e:
-            print(f"Error retrieving context: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.warning("Recalling conversation memories failed (%s)", type(e).__name__)
             return []
+
+        def first(key):
+            rows = results.get(key) or [[]]
+            return rows[0] if rows else []
+
+        recalled = []
+        for doc_id, doc, metadata, distance in zip(
+                first("ids"), first("documents"), first("metadatas"), first("distances")):
+            if doc_id in excluded or not metadata or doc is None:
+                continue
+            # Defence in depth: the filter above already decided this.
+            if person_name not in (metadata.get("sender_name"), metadata.get("receiver_name")):
+                continue
+            if metadata.get("message_type") in EXCLUDED_MESSAGE_TYPES:
+                continue
+            if "basic_needs_json" in metadata:
+                metadata["basic_needs"] = parse_basic_needs_from_json(metadata["basic_needs_json"])
+            recalled.append({
+                "id": doc_id,
+                "content": doc,
+                "metadata": metadata,
+                "relevance_score": 1.0 / (1.0 + max(float(distance or 0.0), 0.0)),
+            })
+            if len(recalled) == top_k:
+                break
+
+        print(f"Recalled {len(recalled)} related memories")
+        return recalled
 
     def get_person_conversation_history(self, person_name: str,
                                         limit: int = 20) -> List[Dict[str, Any]]:
@@ -634,6 +633,14 @@ class ChromaMemoryManager:
         Returns:
             Dictionary with memory statistics
         """
+        health = {
+            "status": self.status,
+            "status_reason": self.status_reason,
+            "failed_writes": self._failed_writes,
+        }
+        if self.collection is None:
+            return {"total_conversations": 0, "unique_people": 0,
+                    "total_messages": 0, "memory_size_mb": 0, **health}
         try:
             # Get collection count
             count = self.collection.count()
@@ -643,7 +650,8 @@ class ChromaMemoryManager:
                     "total_conversations": 0,
                     "unique_people": 0,
                     "total_messages": 0,
-                    "memory_size_mb": 0
+                    "memory_size_mb": 0,
+                    **health,
                 }
 
             # Get all documents to analyze
@@ -677,19 +685,26 @@ class ChromaMemoryManager:
                 "total_messages": count,
                 "message_types": message_types,
                 "people": list(unique_people),
-                "memory_size_mb": round(memory_size_mb, 2)
+                "memory_size_mb": round(memory_size_mb, 2),
+                **health,
             }
 
         except Exception as e:
-            print(f"Error getting memory stats: {e}")
-            return {"error": str(e)}
+            print(f"Error getting memory stats: {type(e).__name__}")
+            return {"error": type(e).__name__, **health}
 
-    def clear_memory(self, person_name: str = None):
+    # Chroma refuses very large delete batches; stay well under its limit.
+    _DELETE_BATCH = 1000
+
+    def clear_memory(self, person_name: str = None) -> bool:
         """
         Clear memory for a specific person or all memory
 
         Args:
             person_name: If provided, clear only this person's memory
+
+        Returns:
+            True when every matching document was deleted, False on failure.
         """
         try:
             if person_name:
@@ -702,15 +717,16 @@ class ChromaMemoryManager:
                         ]
                     }
                 )
-
-                # Delete by IDs
-                if results['ids']:
-                    self.collection.delete(ids=results['ids'])
-                    print(f"Cleared memory for {person_name}")
             else:
-                # Clear all memory
-                self.collection.delete(where={})
-                print("Cleared all memory")
+                results = self.collection.get()
+            ids = list(results.get("ids") or [])
+
+            # Delete by IDs (an empty ``where`` is rejected by Chroma)
+            for start in range(0, len(ids), self._DELETE_BATCH):
+                self.collection.delete(ids=ids[start:start + self._DELETE_BATCH])
+            print(f"Cleared {len(ids)} memory documents")
+            return True
 
         except Exception as e:
-            print(f"Error clearing memory: {e}") 
+            print(f"Error clearing memory: {type(e).__name__}: {e}")
+            return False

@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import streamlit as st
 from core.ui.pixel_theme import inject_pixel_css
+from core.ui.admin import is_admin
 from core.ui.shared_init import require_auth
 from core.log_capture import install_capture
 
@@ -13,6 +14,11 @@ st.set_page_config(page_title="Jenbina — Console", page_icon="📋", layout="w
 inject_pixel_css()
 
 if not require_auth():
+    st.stop()
+
+# The process-wide console logs hold other people's activity: admin only.
+if not is_admin():
+    st.info("This page is only available to the admin.")
     st.stop()
 
 install_capture()

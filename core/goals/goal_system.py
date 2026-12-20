@@ -1,6 +1,7 @@
 """Goal system for Jenbina — generates and tracks short/mid/long-term goals."""
 import json
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Any, Optional
 
@@ -26,6 +27,15 @@ ABANDONMENT_THRESHOLDS = {
     "long_term": 0.05,
 }
 
+# How much confidence a goal regains each time it advances: pursued goals are
+# not abandoned on a timer, neglected ones still decay.
+CONFIDENCE_GAIN = 0.1
+
+
+def new_goal_id() -> str:
+    """A short id a decision can name a goal by; it survives saving."""
+    return "g-" + uuid.uuid4().hex[:6]
+
 
 @dataclass
 class Goal:
@@ -42,9 +52,12 @@ class Goal:
     last_progressed: float = field(default_factory=time.time)
     times_advanced: int = 0
     times_regressed: int = 0
+    # A goal saved before ids existed gets one when it is loaded.
+    id: str = field(default_factory=new_goal_id)
 
     def advance(self, amount: float):
         self.progress = min(1.0, self.progress + amount)
+        self.confidence = min(1.0, self.confidence + CONFIDENCE_GAIN)
         self.times_advanced += 1
         self.last_progressed = time.time()
 
@@ -70,6 +83,7 @@ class Goal:
 
     def to_dict(self) -> dict:
         return {
+            "id": self.id,
             "description": self.description,
             "horizon": self.horizon,
             "source_needs": self.source_needs,
@@ -231,26 +245,59 @@ class GoalSystem:
                     source_needs=item.get("source_needs", []),
                     recommended_actions=item.get("recommended_actions", []),
                 )
+                self._ensure_unique_id(goal)
                 self.goals.append(goal)
         except Exception:
             pass
 
     # -- progress tracking --------------------------------------------------
 
+    def _ensure_unique_id(self, goal: Goal):
+        taken = {g.id for g in self.goals if g is not goal}
+        while goal.id in taken:
+            goal.id = new_goal_id()
+
+    def _named(self, ids) -> Optional[set]:
+        """The ids a decision named, when they can be used; ``None`` to fall back.
+
+        No ids (an older decision, or a reply without the field) and ids that
+        name no goal at all both fall back to matching the action's text.
+        An empty list is a real answer: the action advances no goal.
+        """
+        if not isinstance(ids, (list, tuple)):
+            return None
+        named = {str(i).strip() for i in ids if isinstance(i, str) and i.strip()}
+        if not named:
+            return set() if not ids else None
+        known = {g.id for g in self.goals}
+        return named if named & known else None
+
+    @staticmethod
+    def _text_relevant(goal: Goal, action_lower: str) -> bool:
+        return any(
+            rec.lower() in action_lower or action_lower in rec.lower()
+            for rec in goal.recommended_actions
+        )
+
     def update_progress(self, experience) -> List[Goal]:
-        """Update goal progress based on a new experience. Returns goals that advanced."""
+        """Update goal progress based on a new experience. Returns goals that advanced.
+
+        The goals the decision named (``experience.goal_ids``) are the ones
+        the action concerns; without usable ids, a goal is concerned when one
+        of its recommended actions and the action's text contain each other.
+        """
         advanced = []
         action_lower = experience.action_taken.lower()
+        named = self._named(getattr(experience, "goal_ids", None))
 
         for goal in self.goals:
             if not goal.is_active():
                 continue
 
-            # Check if action is related to goal's recommended actions
-            action_relevant = any(
-                rec.lower() in action_lower or action_lower in rec.lower()
-                for rec in goal.recommended_actions
-            )
+            if named is not None:
+                action_relevant = goal.id in named
+            else:
+                action_relevant = self._text_relevant(goal, action_lower)
             if not action_relevant:
                 continue
 
@@ -260,6 +307,13 @@ class GoalSystem:
                 for need in goal.source_needs
                 if need in experience.needs_delta
             ]
+
+            if not relevant_deltas and named is not None:
+                # A named goal whose source needs are not tracked is judged by
+                # how the action left her overall.
+                relevant_deltas = [
+                    experience.overall_satisfaction_after - experience.overall_satisfaction_before
+                ]
 
             if not relevant_deltas:
                 continue
@@ -291,15 +345,23 @@ class GoalSystem:
         # This method can be called directly with _last_experiences set.
         experiences = getattr(self, "_last_experiences", [])
 
-        related = [
-            e for e in experiences
-            if any(
-                rec.lower() in e.action_taken.lower() or e.action_taken.lower() in rec.lower()
-                for rec in goal.recommended_actions
-            )
-        ][-5:]
+        # As in update_progress: an experience whose decision named usable
+        # goal ids is related only when they name this goal (an empty list
+        # names none); only one without usable ids is judged by its text.
+        related = []
+        for e in experiences:
+            named = self._named(getattr(e, "goal_ids", None))
+            if named is not None:
+                if goal.id in named:
+                    related.append(e)
+            elif self._text_relevant(goal, e.action_taken.lower()):
+                related.append(e)
+        related = related[-5:]
 
         if not related:
+            # Nothing to show the LLM; a goal carried all the way is achieved.
+            if goal.progress >= 1.0:
+                goal.complete()
             return
 
         exp_summary = "\n".join(
@@ -354,7 +416,9 @@ class GoalSystem:
 
     # -- formatting for prompts ---------------------------------------------
 
-    def format_goals_for_prompt(self) -> str:
+    def format_goals_for_prompt(self, with_ids: bool = False) -> str:
+        """Active goals, one per line; ``with_ids`` puts each goal's id first
+        so a decision can name the goals it advances."""
         active = [g for g in self.goals if g.is_active()]
         if not active:
             return "No goals set yet."
@@ -367,7 +431,7 @@ class GoalSystem:
         for g in active:
             actions_str = ", ".join(g.recommended_actions[:3])
             lines.append(
-                f"- [{g.horizon}] {g.description} "
+                f"- {'[' + g.id + '] ' if with_ids else ''}[{g.horizon}] {g.description} "
                 f"(progress: {g.progress:.0%}, confidence: {g.confidence:.0%}) "
                 f"→ {actions_str}"
             )
@@ -400,5 +464,7 @@ class GoalSystem:
     def from_dict(cls, data: dict, llm) -> "GoalSystem":
         system = cls(llm)
         system.goals = [Goal.from_dict(g) for g in data.get("goals", [])]
+        for goal in system.goals:
+            system._ensure_unique_id(goal)
         system._experience_count_since_generation = data.get("experience_count_since_generation", 0)
         return system

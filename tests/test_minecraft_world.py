@@ -309,6 +309,38 @@ class TestObserve(ProviderCase):
         self.assertNotIn(label, self.world.observe(self.person, self.memory, awake).labels)
 
 
+class TestRealStakesInMinecraft(ProviderCase):
+    """Her body owns hunger there: its clock follows the food bar and nothing is counted twice."""
+
+    def test_deprivation_follows_the_food_bar_and_costs_health_once(self):
+        from core.needs.maslow_needs import DEPRIVATION_GRACE_HOURS, _drain_between
+        needs = self.person.maslow_needs
+        self.person.suspend_until(NOON)
+        self.world.sync_body(self.person, observation(food=2), NOON)
+        hours = DEPRIVATION_GRACE_HOURS + 3
+        with patch("core.needs.maslow_needs.random.uniform", return_value=1.0):
+            for quarter in range(1, int(hours * 4) + 1):
+                self.person.update_all_needs(now=NOON + timedelta(minutes=15 * quarter),
+                                             skip_needs=self.world.skip_needs)
+        self.assertEqual(needs.get_need_satisfaction("hunger"), 10.0)     # the body's value, untouched
+        self.assertAlmostEqual(needs.deprivation_hours["hunger"], hours)
+        self.assertAlmostEqual(needs.health_debt, _drain_between(0, 3))   # one need, counted once
+        self.assertAlmostEqual(needs.get_need_satisfaction("health"), 100 - 2 * hours - needs.health_debt)
+
+        # Once the body has eaten, the clock stops and her health starts to come back.
+        later = NOON + timedelta(hours=hours)
+        self.world.sync_body(self.person, observation(food=20), later)
+        with patch("core.needs.maslow_needs.random.uniform", return_value=1.0):
+            self.person.update_all_needs(now=later + timedelta(hours=1), skip_needs=self.world.skip_needs)
+        self.assertNotIn("hunger", needs.deprivation_hours)
+        self.assertEqual(needs.get_need_satisfaction("hunger"), 100.0)
+
+    def test_her_health_need_is_not_read_from_the_game(self):
+        # Only hunger is synced from the body; her health need stays hers, so the
+        # deprivation cost to it is not a second copy of the game's own damage.
+        self.assertEqual(MinecraftWorld.skip_needs, ("hunger",))
+
+
 class TestPerform(ProviderCase):
     def setUp(self):
         super().setUp()
@@ -616,9 +648,29 @@ class TestRunnerInMinecraft(unittest.TestCase):
         self.assertEqual(result["action_decision"]["outcome"], UNCLEAR_CHOICE)
         self.assertNotIn(("act", "eat", {}), self.bridge.calls)
 
+    def test_a_held_back_action_is_never_performed_in_the_world(self):
+        self.stack.enter_context(patch.object(
+            self.runner, "create_asimov_check_system",
+            return_value=lambda situation: {"compliant": False, "explanation": "It could hurt someone."}))
+        result = self.run_beat()
+        self.assertTrue(result["held_back"])
+        self.assertIsNone(result["matched_action"])
+        self.assertIsNone(result["world_outcome"])
+        self.assertEqual(self.bridge.calls, ["start", "end"])      # she looked, and did not act
+        event = self.action_event()
+        self.assertTrue(event.title.startswith("Jenbina held back from "))
+        self.assertEqual(self.context["jenbina_location"], "Jenbina's House")
+
     def test_hunger_is_the_bodys_and_is_not_decayed_by_the_clock(self):
         self.run_beat()
         self.assertEqual(self.person.maslow_needs.get_need_satisfaction("hunger"), 80.0)
+
+    def test_a_starving_body_is_tracked_by_its_food_bar_not_by_the_clock(self):
+        self.bridge.observation = observation(food=2, nearby={"logs": 4})
+        self.run_beat()
+        needs = self.person.maslow_needs
+        self.assertEqual(needs.get_need_satisfaction("hunger"), 10.0)
+        self.assertIn("hunger", needs.deprivation_hours)
 
     def test_a_credited_action_cannot_feed_her(self):
         # The "drink" effect carries a little hunger; her body's food bar must win.
@@ -682,6 +734,22 @@ class TestRunnerInMinecraft(unittest.TestCase):
         offered = replan.call_args.kwargs["world_context"]["possible_actions"]
         self.assertIn("Chop wood from the trees nearby", offered)
         self.assertIn("Rest for a while", offered)
+        # A step may name only a key this scene offers, and no place.
+        self.assertIn("work_on_goals", replan.call_args.kwargs["categories"])
+        self.assertIn("rest", replan.call_args.kwargs["categories"])
+        self.assertNotIn("seek_love", replan.call_args.kwargs["categories"])
+        self.assertEqual(replan.call_args.kwargs["places"], ())
+
+    def test_a_plan_step_counts_only_what_the_bridge_says_happened(self):
+        from core.planning.planning_system import Plan, PlanStep
+        plan = Plan("Build a hut", 0, goal_horizon="short_term")
+        plan.steps = [PlanStep("Chop wood", "chop wood", "", status="active", action_category="work_on_goals")]
+        self.person.planning_system.plans = [plan]
+        self.bridge.result = {"ok": False, "summary": "The tree was too far.", "died": False,
+                              "observation": None}
+        result = self.run_beat()
+        self.assertEqual(result["plan_progress"]["result"], "step_in_progress")   # tried, not done
+        self.assertEqual(plan.current_step_index, 0)
 
     def test_a_beat_whose_host_has_stopped_does_nothing_in_the_world(self):
         from core.simulation_runner import BeatAbandoned
@@ -708,10 +776,9 @@ class TestRunnerInMinecraft(unittest.TestCase):
 
     def test_an_unreachable_world_stops_the_beat_before_any_llm_call(self):
         self.bridge.fail_start = True
-        needs_chain = self.stack.enter_context(patch.object(self.runner, "create_basic_needs_chain"))
         with self.assertRaises(WorldUnavailable):
             self.run_beat()
-        needs_chain.assert_not_called()
+        self.world_chain.assert_not_called()
         self.decide.assert_not_called()
         self.assertEqual(self.context["event_log"].recent(), [])
 
@@ -727,7 +794,7 @@ class TestRunnerInMinecraft(unittest.TestCase):
 
     def test_without_a_provider_the_runner_is_the_palo_alto_runner(self):
         del self.context["world_provider"]
-        self.world_chain.return_value = lambda person, world, recent_actions="": json.dumps(
+        self.world_chain.return_value = lambda person, world, recent_actions="", **k: json.dumps(
             {"list_of_descriptions": [], "list_of_actions": ["Walk to Coupa Cafe"]})
         self.decide.return_value = dict(ACTION)
         result = self.run_beat()

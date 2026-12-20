@@ -89,6 +89,30 @@ class TestFixLlmJson(unittest.TestCase):
         result = fix_llm_json(broken, llm)
         self.assertEqual(result, {"key1": "value1"})
 
+    @patch("core.fix_llm_json.LLMChain")
+    def test_strict_prompt_formats_and_reaches_the_llm(self, mock_chain_cls):
+        # Chains that really format their prompt: the strict prompt's example
+        # object must not be read as a template variable.
+        prompts = []
+        replies = iter(["still broken", '{"key1": "value1"}'])
+
+        def build(llm, prompt):
+            chain = MagicMock()
+
+            def invoke(inputs):
+                prompts.append(prompt.format(**inputs))
+                return {"text": next(replies)}
+
+            chain.invoke.side_effect = invoke
+            return chain
+
+        mock_chain_cls.side_effect = build
+        result = fix_llm_json("totally broken content", MagicMock())
+        self.assertEqual(result, {"key1": "value1"})
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('{"key1": "value1", "key2": "value2"}', prompts[1])
+        self.assertIn("Content: totally broken content", prompts[1])
+
     # ------------------------------------------------------------------
     # Both LLM passes fail → fallback dict (lines 63-65)
     # ------------------------------------------------------------------

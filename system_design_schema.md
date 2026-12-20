@@ -1,3 +1,5 @@
+> This document describes the architecture as of February 2026. For the current architecture, see [README.md](README.md).
+
 # Jenbina System Design Schema
 
 ## Overview

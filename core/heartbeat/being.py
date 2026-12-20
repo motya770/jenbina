@@ -26,7 +26,9 @@ def build_person(state_json: str | None, llm, llm_json_mode, insight_llm) -> Per
     if person.planning_system is None:
         person.init_planning_system(llm_json_mode)
     if person.inner_monologue is None:
-        person.init_inner_monologue(llm)
+        # The JSON LLM, as a restored monologue gets from Person.deserialize:
+        # her inner voice uses the same LLM whether she is new or restored.
+        person.init_inner_monologue(llm_json_mode)
     if person.social_cognition is None:
         person.init_social_cognition()
     if person.self_narrative is None:

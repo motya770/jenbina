@@ -78,6 +78,20 @@ class TestTitles(unittest.TestCase):
                          ("gap", "Was away for 3h 10m", {"seconds": 11400}))
         self.assertTrue({SLEEP, WAKE, GAP}.issubset(KINDS))
 
+    def test_body_events_and_collapse_have_plain_titles_and_render(self):
+        from core.timeline import BODY, make_body
+        from core.ui.pixel_theme import event_html
+        from core.ui.timeline import HER_DAY_KINDS
+        started = make_body("deprived", True, ["hunger", "sleep"], 41.27)
+        self.assertEqual((started.kind, started.title), (BODY, "Going without hunger and sleep began to cost her health"))
+        self.assertEqual(started.detail, {"condition": "deprived", "started": True,
+                                          "needs": ["hunger", "sleep"], "health": 41.3})
+        self.assertEqual(make_body("weak", False).title, "Recovered her strength")
+        self.assertEqual(make_sleep("collapsed").title, "Collapsed from exhaustion")
+        self.assertIn(BODY, KINDS)
+        self.assertIn(BODY, HER_DAY_KINDS)
+        self.assertIn(">BODY<", event_html(BODY, started.title))
+
     def test_shorten_cuts_at_word_boundary_with_ellipsis(self):
         self.assertEqual(shorten("attend live music at coupa cafe tonight", 20), "attend live music…")
 
@@ -122,7 +136,8 @@ class TestTitles(unittest.TestCase):
         self.assertEqual(make_plan("step_completed", "g", "call a friend").title, "Plan step done: call a friend")
         self.assertEqual(make_plan("replanned", "g", "s1").title, "Replanned: g, first step s1")
         self.assertEqual(make_plan("completed", "g", "").title, "Plan finished: g")
-        self.assertEqual(make_plan("overridden", "g", "s").title, "Plan step skipped for an urgent need")
+        self.assertEqual(make_plan("overridden", "g", "s").title, "Plan step set aside")
+        self.assertEqual(make_plan("suspended", "g", "s").title, "Plan step set aside for an urgent need")
         self.assertEqual(make_move("Jenbina's House", "Coupa Cafe").title, "Walked from Jenbina's House to Coupa Cafe")
 
     def test_thought_keeps_full_text(self):
@@ -212,12 +227,25 @@ class TestRecording(unittest.TestCase):
 
     def test_plan_events(self):
         self.assertEqual(record_plan_step(self.log, "step_completed", "g", "call").title, "Plan step done: call")
-        self.assertEqual(record_plan_step(self.log, "step_overridden", "g", "call").title, "Plan step skipped for an urgent need")
+        self.assertEqual(record_plan_step(self.log, "step_overridden", "g", "call").title, "Plan step set aside")
+        self.assertEqual(record_plan_step(self.log, "step_suspended", "g", "call").title,
+                         "Plan step set aside for an urgent need")
         self.assertIsNone(record_plan_step(self.log, None, "g", "call"))
         plan = SimpleNamespace(goal_description="g", steps=[SimpleNamespace(description="s1")])
         self.assertEqual(record_replan(self.log, plan).title, "Replanned: g, first step s1")
         self.assertIsNone(record_replan(self.log, None))
         self.assertEqual(record_plan_finished(self.log, plan).title, "Plan finished: g")
+
+    def test_a_replan_names_the_current_step_not_a_completed_one(self):
+        from core.planning.planning_system import Plan, PlanStep
+        done = PlanStep("buy bread", "walk to bakery", "", status="completed")
+        new = PlanStep("make toast", "toast bread", "", status="active")
+        plan = Plan(goal_description="g", goal_id=0, steps=[done, new], current_step_index=1)
+        self.assertEqual(record_replan(self.log, plan).title, "Replanned: g, first step make toast")
+        # A plan without get_current_step: the first step not completed.
+        loose = SimpleNamespace(goal_description="g", steps=[
+            SimpleNamespace(description="s1", status="completed"), SimpleNamespace(description="s2")])
+        self.assertEqual(record_replan(self.log, loose).title, "Replanned: g, first step s2")
 
 
 class TestBuildTimeline(unittest.TestCase):

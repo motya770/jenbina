@@ -826,7 +826,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_each_one_runs_on_the_cheapest_model(self):
         for profile in self.profiles().values():
-            self.assertEqual(profile["model"], {"model": "gpt-5-nano", "params": {"reasoning": {"effort": "low"}}})
+            self.assertEqual(profile["model"], {"model": "gpt-5.4-nano", "params": {"reasoning": {"effort": "low"}}})
 
 
 if __name__ == "__main__":

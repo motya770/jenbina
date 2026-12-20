@@ -3,6 +3,8 @@ from langchain.prompts import PromptTemplate
 from langchain.llms.base import BaseLLM
 from typing import List, Callable, Dict, Any, Optional
 from ..needs.maslow_needs import BasicNeeds
+from ..needs.needs_prompt import format_pressing_needs
+from ..planning.planning_system import urgent_needs
 from ..person.person import Person
 from datetime import datetime
 from .environment_simulator import EnvironmentSimulator, EnvironmentState, WeatherData, TimeData
@@ -302,7 +304,7 @@ def create_world_description_system(llm: BaseLLM) -> Callable:
             "mood_factors", "environment_description",
             "last_descriptions", "recent_actions",
             "hunger_satisfaction", "sleep_satisfaction",
-            "safety_satisfaction", "overall_satisfaction",
+            "safety_satisfaction", "overall_satisfaction", "pressing_needs", "intention",
         ],
         template="""You are a vivid world narrator describing the environment around a person living in Palo Alto, California.
 Describe ONLY the environment, surroundings, streets, and atmosphere. Omit the person's feelings and inner thoughts.
@@ -333,9 +335,13 @@ Describe ONLY the environment, surroundings, streets, and atmosphere. Omit the p
 
 === PERSON'S NEEDS (for context — do NOT describe feelings, only reflect in available actions) ===
 Hunger: {hunger_satisfaction:.1f}%  |  Sleep: {sleep_satisfaction:.1f}%  |  Safety: {safety_satisfaction:.1f}%  |  Overall: {overall_satisfaction:.1f}%
+Lowest needs (lowest first): {pressing_needs}
 
 === RECENT ACTIONS (most recent last) ===
 {recent_actions}
+
+=== WHAT SHE MEANS TO DO NEXT (the step of her plan) ===
+{intention}
 
 === PREVIOUS DESCRIPTIONS (maintain continuity) ===
 {last_descriptions}
@@ -360,7 +366,8 @@ Generate a rich, immersive description of the world. Respond in JSON with these 
   - Walking to specific streets or neighborhoods
   - Visiting specific named locations with brief reason why
   - Indoor vs outdoor options based on weather
-  - Actions that address their current need levels (e.g. if hungry, suggest specific nearby restaurants)
+  - Actions that address their current need levels, the lowest needs above first (e.g. if hungry, suggest specific nearby restaurants; if belonging is low, somewhere to meet people)
+  - If what she means to do next is possible here and now, one action that carries it out (at its place, when it names one)
 
 "reasoning": Brief explanation of why these descriptions and actions fit the current moment.
 
@@ -369,7 +376,8 @@ Each action should mention a SPECIFIC location or activity, not generic suggesti
 """
     )
 
-    def get_world_description(person: Person, world: WorldState, recent_actions: str = "None yet.") -> str:
+    def get_world_description(person: Person, world: WorldState, recent_actions: str = "None yet.",
+                              intention: str = "Nothing in particular.") -> str:
         """
         Generate a coherent world description based on current state and person's needs.
         """
@@ -395,6 +403,8 @@ Each action should mention a SPECIFIC location or activity, not generic suggesti
                 sleep_satisfaction=sleep_satisfaction,
                 safety_satisfaction=safety_satisfaction,
                 overall_satisfaction=overall_satisfaction,
+                pressing_needs=format_pressing_needs(maslow_needs, urgent=urgent_needs(maslow_needs)),
+                intention=intention or "Nothing in particular.",
             )
         )
 

@@ -17,6 +17,7 @@ from .events import (
     make_mood,
     make_move,
     make_plan,
+    make_surprise,
     make_thought,
     mood_changes,
 )
@@ -43,7 +44,8 @@ def record_move(log: EventLog, old_location: str, new_location: Optional[str]) -
 
 def record_action(log: EventLog, action_response: dict, satisfaction_before: float,
                   satisfaction_after: float, world_summary: dict) -> TimelineEvent:
-    """The chosen action with its reasoning, lessons and world context."""
+    """The chosen action with its reasoning, lessons and world context, or
+    the action she held back from when the response says ``held_back``."""
     response = action_response if isinstance(action_response, dict) else {"chosen_action": str(action_response)}
     summary = world_summary or {}
     location = (summary.get("location") or {}).get("name", "")
@@ -61,6 +63,19 @@ def record_action(log: EventLog, action_response: dict, satisfaction_before: flo
         weather,
         temperature,
         outcome=str(response.get("outcome", "") or ""),
+        held_back=bool(response.get("held_back")),
+    ))
+
+
+def record_surprise(log: EventLog, action: str, prediction, outcome, comparison,
+                    at_least: float) -> Optional[TimelineEvent]:
+    """A surprising outcome of her own action (``core/learning/prediction.py``
+    objects), only when its surprise is at least ``at_least``."""
+    if prediction is None or outcome is None or comparison is None or comparison.surprise < at_least:
+        return None
+    return log.record(make_surprise(
+        action, prediction.improves, outcome.improved, comparison.missed, outcome.performed,
+        comparison.held, prediction.chance, comparison.surprise,
     ))
 
 
@@ -101,15 +116,32 @@ def record_plan_step(log: EventLog, step_result: Optional[str], goal_description
         return log.record(make_plan("step_completed", goal_description, step_description))
     if step_result == "step_overridden":
         return log.record(make_plan("overridden", goal_description, step_description))
+    if step_result == "step_suspended":
+        return log.record(make_plan("suspended", goal_description, step_description))
     return None
 
 
 def record_replan(log: EventLog, plan) -> Optional[TimelineEvent]:
-    """A replanned goal with its new first step."""
+    """A replanned goal with the step she now works on.
+
+    A replan keeps the completed steps at the start of the plan, so the step
+    named is the plan's current one (else the first one not completed), never
+    one she already did.
+    """
     if plan is None:
         return None
-    first_step = plan.steps[0].description if getattr(plan, "steps", None) else ""
-    return log.record(make_plan("replanned", plan.goal_description, first_step))
+    return log.record(make_plan("replanned", plan.goal_description, next_step_description(plan)))
+
+
+def next_step_description(plan) -> str:
+    """The description of the step ``plan`` is at: its current step, else the
+    first step not completed; "" when there is none."""
+    current = getattr(plan, "get_current_step", None)
+    step = current() if callable(current) else None
+    if step is None:
+        step = next((s for s in getattr(plan, "steps", None) or []
+                     if getattr(s, "status", None) != "completed"), None)
+    return getattr(step, "description", "") if step is not None else ""
 
 
 def record_plan_finished(log: EventLog, plan) -> TimelineEvent:

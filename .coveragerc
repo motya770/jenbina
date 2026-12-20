@@ -4,9 +4,7 @@ source = core
 omit =
     core/ui/*
     core/app.py
-    core/engine.py
     core/pages/*
-    core/person.py
 
 [report]
 exclude_lines =

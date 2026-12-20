@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import streamlit as st
 from core.ui.pixel_theme import inject_pixel_css
+from core.ui.admin import is_admin
 from core.ui.shared_init import require_auth
 from core.ui.simulation import render_mood_indicator
 from core.ui.sidebar import (
@@ -24,7 +25,8 @@ if not require_auth():
 
 environment_simulator = st.session_state.environment_simulator
 memory_manager = st.session_state.memory_manager
-debug_mode = st.session_state.get("debug_mode", False)
+# Debug controls show internals and can clear the shared memory: admin only.
+debug_mode = st.session_state.get("debug_mode", False) and is_admin()
 
 st.title("🌍 Environment & Debug")
 
