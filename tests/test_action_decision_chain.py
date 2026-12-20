@@ -19,13 +19,23 @@ def _make_mock_llm(response_content: str = "{}"):
     return mock
 
 
+class TestStripControlCharacters(unittest.TestCase):
+    def test_c0_and_del_go_and_normal_whitespace_and_letters_stay(self):
+        from core.cognition.action_decision_chain import strip_control_characters
+        self.assertEqual(strip_control_characters("caf\u0000e9 and morning\u0014open\u007f"),
+                         "cafe9 and morningopen")
+        self.assertEqual(strip_control_characters("a\tb\nc\rd é ☕"), "a\tb\nc\rd é ☕")
+        self.assertEqual(strip_control_characters("\x01\x08\x0b\x0c\x0e\x1f"), "")
+        self.assertIsNone(strip_control_characters(None))
+        self.assertEqual(strip_control_characters(3), 3)
+
+
 class TestPromptTemplates(unittest.TestCase):
     """Tests for the prompt template definitions."""
 
     def test_assess_prompt_has_required_variables(self):
         expected_vars = {
-            "hunger_satisfaction", "sleep_satisfaction", "safety_satisfaction",
-            "overall_satisfaction", "emotional_state", "world_state_info",
+            "needs_text", "overall_satisfaction", "emotional_state", "world_state_info",
             "current_plan_step", "learned_lessons", "current_goals",
             "working_memory", "inner_monologue", "self_narrative",
             "curiosity_context", "recent_actions", "self_reflection", "remembered",
@@ -39,7 +49,7 @@ class TestPromptTemplates(unittest.TestCase):
     def test_decide_prompt_has_required_variables(self):
         expected = {"assessment", "deliberation", "current_plan_step", "current_goals",
                     "learned_lessons", "action_categories", "destinations",
-                    "prediction_record", "need_names"}
+                    "prediction_record", "need_names", "needs_text"}
         self.assertEqual(set(DECIDE_PROMPT.input_variables), expected)
 
 
@@ -214,15 +224,46 @@ class TestStructuredDecision(unittest.TestCase):
         prompt = self._decide_prompt()
         line = next(l for l in prompt.splitlines() if l.startswith("- prediction:"))
         self.assertIn(f"at most {MAX_PREDICTED_NEEDS} needs", line)
-        self.assertIn("already full", line)
+        self.assertIn("none marked (full)", line)
+
+    def _prompts(self, person):
+        step_outputs = [json.dumps({"pressing_needs": []}), json.dumps({"candidates": []}),
+                        json.dumps({"chosen_action": "Walk to Jenbina\u0019s House\u0000 at dawn\u007f",
+                                    "action_category": "rest"})]
+        llm = MagicMock()
+        llm.invoke.side_effect = [MagicMock(content=text) for text in step_outputs]
+        decision = create_action_decision_chain(llm)(person, None, llm, None)
+        return [call.args[0] for call in llm.invoke.call_args_list], decision
+
+    def test_assess_and_decide_show_every_need_by_level(self):
+        from core.needs.needs_prompt import format_needs_for_prompt
+        from core.person.person import Person
+        person = Person()
+        person.maslow_needs.needs["confidence"].satisfaction = 33.0
+        person.maslow_needs.needs["hunger"].satisfaction = 100.0
+        (assess, _, decide), _ = self._prompts(person)
+        text = format_needs_for_prompt(person.maslow_needs)
+        for prompt in (assess, decide):
+            self.assertIn(text.split("\n")[0], prompt)
+            self.assertIn("Esteem: self_esteem 50, confidence 33,", prompt)
+            self.assertIn("hunger 100 (full)", prompt)
+            self.assertIn("Most pressing (lowest first): ", prompt)
+        self.assertIn("- Overall satisfaction: ", assess)
+        self.assertNotIn("Hunger satisfaction", assess)
+
+    def test_control_characters_are_stripped_from_the_chosen_action(self):
+        from core.person.person import Person
+        _, decision = self._prompts(Person())
+        self.assertEqual(decision["chosen_action"], "Walk to Jenbinas House at dawn")
 
     def test_a_prediction_is_asked_for_with_her_needs_and_her_record(self):
         from core.learning.learning_system import LearningSystem
         from core.person.person import Person
         prompt = self._decide_prompt()
-        self.assertIn('- prediction: what I expect the action to do, {"improves": [at most 3 needs this one '
-                      'action will most directly raise, most certain first, not every need it might help a '
-                      'little and none that is already full, names from: hunger, thirst, sleep,', prompt)
+        self.assertIn('- prediction: what the chosen action_category will do to my needs, not what I hope '
+                      'for, {"improves": [at most 3 needs this kind of action raises', prompt)
+        self.assertIn('most certain first, none marked (full), [] if nothing will rise, '
+                      'names from: hunger, thirst, sleep,', prompt)
         self.assertIn('"chance": 0.0 to 1.0, how likely it is to work as intended}', prompt)
         self.assertIn("How my predictions have turned out: No predictions checked yet.\n", prompt)
         person = Person()

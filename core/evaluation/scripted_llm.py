@@ -364,10 +364,10 @@ class ScriptedLLM:
     # -- the decision ------------------------------------------------------
 
     def _answer_assess(self, text: str, rng: random.Random) -> dict:
-        needs = {
-            "hunger": _number(r"Hunger satisfaction: ([\d.]+)%", text),
-            "sleep": _number(r"Sleep satisfaction: ([\d.]+)%", text),
-            "safety": _number(r"Safety satisfaction: ([\d.]+)%", text),
+        needs = {   # from the per-level lines of her needs (format_needs_for_prompt)
+            "hunger": _number(r"(?m)^Physiological\b.*?: .*\bhunger ([\d.]+)", text),
+            "sleep": _number(r"(?m)^Physiological\b.*?: .*\bsleep ([\d.]+)", text),
+            "safety": _number(r"(?m)^Safety\b.*?: .*\bsecurity ([\d.]+)", text),
             "overall": _number(r"Overall satisfaction: ([\d.]+)%", text),
         }
         time_match = re.search(r"\nTime: (\w+) \(", text)
