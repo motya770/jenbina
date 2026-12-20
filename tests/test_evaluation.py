@@ -384,7 +384,11 @@ class TestReplay(unittest.TestCase):
     def test_crediting_follows_the_decision_fields(self):
         # The scripted LLM names the labelled key; one decision in ten has a
         # spoilt field, so the measured agreement stays honest, not perfect by fiat.
-        metrics = compute_metrics(replay(48, seed=0).records).to_dict()
+        records = replay(48, seed=0).records
+        metrics = compute_metrics(records).to_dict()
+        # Every action the scripted LLM offered is labelled, those that should earn nothing too.
+        done = [r for r in records if r.kind == "beat" and r.chosen_action]
+        self.assertTrue(done and all(r.labelled for r in done))
         self.assertGreaterEqual(metrics["actions"]["crediting_agreement"], 0.95)
         self.assertGreaterEqual(metrics["actions"]["credited_share"], 0.95)
         self.assertGreaterEqual(metrics["goals_and_plans"]["goals_advanced"], 5)
@@ -466,6 +470,10 @@ class TestMetricFunctions(unittest.TestCase):
         self.assertEqual(actions["credited_share"], 0.75)          # 3 of 4 done, held back excluded
         self.assertEqual(actions["credited_keys"], {"eat": 2, "learn_new_things": 1})
         self.assertEqual(actions["crediting_agreement"], 0.667)    # 2 of 3 labelled
+        # An action labelled to earn nothing counts, and crediting it is a mistake.
+        records += [record(7, action="Scroll aimlessly through my phone", matched="eat", labelled=True),
+                    record(8, action="Stare at the wall", matched=None, labelled=True)]
+        self.assertEqual(compute_metrics(records).actions["crediting_agreement"], 0.6)   # 3 of 5
 
     def test_needs(self):
         records = [

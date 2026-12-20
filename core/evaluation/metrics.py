@@ -54,12 +54,13 @@ def action_metrics(records: Sequence[BeatRecord]) -> dict:
 
 
 def _agreement(done: Sequence[BeatRecord]) -> Optional[float]:
-    """Share of actions credited with the key their label gives (needs labels).
+    """Share of labelled actions credited with the key their label gives.
 
+    Actions labelled to earn nothing count too: crediting one is a mistake.
     Only meaningful when the LLM knows each action's label (the scripted
-    one); ``None`` when no record carries a label.
+    one); ``None`` when no record carries a label (a live run).
     """
-    labelled = [r for r in done if r.expected_key is not None]
+    labelled = [r for r in done if r.labelled or r.expected_key is not None]
     if not labelled:
         return None
     return round(sum(1 for r in labelled if r.matched_action == r.expected_key) / len(labelled), 3)

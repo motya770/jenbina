@@ -66,8 +66,11 @@ class BeatRecord:
     kind: str
     chosen_action: Optional[str] = None
     matched_action: Optional[str] = None
-    # The labelled key of the chosen action, when the LLM knows it (scripted).
+    # The labelled key of the chosen action, when the LLM knows it (scripted),
+    # and whether it knows it: ``labelled`` with ``expected_key`` None is an
+    # action that should earn nothing; unlabelled means the label is unknown.
     expected_key: Optional[str] = None
+    labelled: bool = False
     held_back: bool = False
     fell_asleep: bool = False
     error: str = ""
@@ -337,9 +340,10 @@ def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_l
     record.plan_progress = dict(result.get("plan_progress") or {})
     if recall_seconds is not None:
         recall_seconds.append(float(result.get("recall_seconds") or 0.0))
-    label_for = getattr(llm, "label_for", None)
-    if callable(label_for):
+    label_for, offered = getattr(llm, "label_for", None), getattr(llm, "offered", None)
+    if callable(label_for) and callable(offered) and offered(record.chosen_action):
         record.expected_key = label_for(record.chosen_action)
+        record.labelled = True
     situation.consecutive_failures = 0
     situation.beat_index += 1
     situation.history.append({
