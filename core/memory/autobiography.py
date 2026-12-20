@@ -74,6 +74,10 @@ NOTHING_REMEMBERED = "Nothing from before comes to mind yet."
 MIN_EPISODES_TO_CONSOLIDATE = 10
 # The most episodes the consolidation prompt shows (the most important ones).
 CONSOLIDATION_EPISODES = 60
+# The most life events one look back reads (the oldest not yet summarised).
+# After nights that could not be summarised the backlog can exceed it: the
+# summary then covers these, and the rest is carried into the next one.
+PENDING_EVENTS_LIMIT = 5000
 SUMMARY_LIMIT = 800
 LEARNED_LIMIT = 3
 LEARNED_ITEM_LIMIT = 200
@@ -413,8 +417,9 @@ def episodes_from_events(events: Iterable[TimelineEvent], first_arrivals: Option
 class Autobiography:
     """Her memory of her own life over a life-event log and a day book.
 
-    ``events`` is an ``EventLog`` (``LifeEventLog`` for the live being): only
-    its ``recent`` is read. ``days`` keeps the day summaries (``BeingStore``
+    ``events`` is an ``EventLog`` (``LifeEventLog`` for the live being): its
+    ``recent`` is read for recall, and a day's look back reads the life events
+    since the last summary by time (its store's ``get_events_between``). ``days`` keeps the day summaries (``BeingStore``
     or ``MemoryDayBook``). ``clock`` gives "now" for a chat's recall.
     """
 
@@ -504,11 +509,42 @@ class Autobiography:
         if self.days.has_day_summary(day):
             return None
         since = self.last_through()
-        episodes = tuple(e for e in self.episodes()
+        events = self._events_between(since, until, PENDING_EVENTS_LIMIT)
+        # Each event becomes an episode by itself (a fresh place context,
+        # and not the recall cache, which keeps the window's episodes).
+        episodes = tuple(e for e in episodes_from_events(events, self._arrivals())
                          if e.at <= until and (since is None or e.at > since))
         if len(episodes) < MIN_EPISODES_TO_CONSOLIDATE:
             return None
         return PendingDay(day, episodes, until)
+
+    def _events_between(self, since: Optional[datetime], until: datetime,
+                        limit: int) -> list[TimelineEvent]:
+        """Life events after ``since`` up to ``until``, oldest first, read by
+        time rather than from the recall window (which holds only the newest
+        events, so a long backlog of unsummarised days would fall out of it).
+
+        At most ``limit`` of the oldest are returned. When the limit cuts the
+        backlog, events sharing the last one's time are left for the next
+        read too, so the summary's ``through_at`` never passes an unread one.
+        """
+        store = getattr(self.events, "store", None)
+        loader = getattr(store, "get_events_between", None)
+        if callable(loader):
+            events = [
+                TimelineEvent(row["kind"], row["title"], row.get("detail") or {},
+                              row["created_at"], row.get("id"))
+                for row in loader(since, until, limit=limit + 1)
+            ]
+        else:                     # an in-memory log (tests, the evaluation replay)
+            events = [e for e in self.events.recent(10 ** 9)
+                      if e.created_at <= until and (since is None or e.created_at > since)]
+        if len(events) > limit:
+            events = events[:limit]
+            last = events[-1].created_at
+            trimmed = [e for e in events if e.created_at != last]
+            events = trimmed or events
+        return events
 
     def keep(self, summary: DaySummary, owner: Optional[str] = None) -> bool:
         """Store a day summary once; False when the day already has one or
@@ -598,13 +634,20 @@ Use only what the moments above say. Respond in JSON:
 
 
 def consolidation_prompt(pending: PendingDay) -> str:
-    """The prompt for one day: its most important episodes, in order."""
+    """The prompt for one day: its most important episodes, in order.
+
+    However long the backlog carried into it, the prompt holds at most
+    ``CONSOLIDATION_EPISODES`` episodes; when they span more than one day
+    each line also says which day.
+    """
     chosen = sorted(pending.episodes, key=lambda e: (e.importance, e.at), reverse=True)[:CONSOLIDATION_EPISODES]
     chosen.sort(key=lambda e: e.at)
+    several_days = len({life_day(e.at) for e in chosen}) > 1
+    stamp = "%a %H:%M" if several_days else "%H:%M"
     lines = []
     for episode in chosen:
         where = f" ({episode.place})" if episode.place else ""
-        lines.append(f"- {episode.at.strftime('%H:%M')} {episode.text}{where}")
+        lines.append(f"- {episode.at.strftime(stamp)} {episode.text}{where}")
     return CONSOLIDATION_PROMPT.format(episodes="\n".join(lines))
 
 

@@ -212,6 +212,16 @@ class TestDay(unittest.TestCase):
         self.assertEqual(summary.through_at, T0)
         self.assertIsNone(parse_consolidation('{"learned": []}', MagicMock(), pending, T0))
 
+    def test_the_prompt_is_bounded_and_dates_a_backlog_of_several_days(self):
+        many = tuple(episode(f"I read page {i}.", T0 + timedelta(hours=i)) for i in range(200))
+        prompt = consolidation_prompt(PendingDay("2026-11-24", many, T0 + timedelta(days=9)))
+        lines = [line for line in prompt.splitlines() if "I read page" in line]
+        self.assertEqual(len(lines), ab.CONSOLIDATION_EPISODES)
+        day_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        self.assertTrue(all(line[2:5] in day_names for line in lines))
+        one_day = consolidation_prompt(PendingDay("2026-11-16", many[:12], T0 + timedelta(hours=12)))
+        self.assertIn("- 09:00 I read page 0.", one_day)
+
     def test_the_narrative_takes_what_she_learned(self):
         narrative = SelfNarrativeSystem()
         before = narrative.values["growth"]
@@ -263,6 +273,54 @@ class TestStore(unittest.TestCase):
         self.assertNotIn("the first time", texts[2])
         recalled = memory.recall("baylands", T0 + timedelta(hours=3), k=1)
         self.assertIn("Baylands", recalled[0][0].text)
+
+
+class TestPendingBacklog(unittest.TestCase):
+    """Days that could not be summarised are read by time, not from the
+    recall window, so none of them falls out of the next summary."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = BeingStore(os.path.join(temporary.name, "being.db"))
+        self.log = LifeEventLog(self.store)
+
+    def record(self, count, start, label="Read chapter"):
+        for i in range(count):
+            self.log.record(at(action(f"{label} {i}", 50, 52), start + timedelta(minutes=15 * i)))
+
+    def test_a_backlog_longer_than_the_window_is_carried_whole(self):
+        memory = Autobiography(self.log, self.store, clock=lambda: T0, window=20)
+        self.record(25, T0)                                         # a night that was not summarised
+        self.record(25, T0 + timedelta(days=1), label="Wrote page")
+        until = T0 + timedelta(days=1, hours=12)
+        pending = memory.pending_day("2026-11-17", until)
+        self.assertEqual(len(pending.episodes), 50)
+        self.assertEqual(pending.episodes[0].at, T0)                # the oldest unsummarised moment is there
+        self.assertEqual(len(memory.episodes()), 20)                 # recall keeps its window
+        summary = parse_consolidation(json.dumps({"summary": "Two days."}), MagicMock(), pending, until)
+        self.assertTrue(memory.keep(summary))
+        self.assertIsNone(memory.pending_day("2026-11-18", until))  # nothing left behind
+
+    def test_a_backlog_past_the_read_limit_is_summarised_in_turn_without_a_gap(self):
+        memory = Autobiography(self.log, self.store, clock=lambda: T0)
+        self.record(14, T0)
+        # Two moments at the same instant straddle the limit of fifteen.
+        self.log.record(at(action("Tied A"), T0 + timedelta(minutes=15 * 14)))
+        self.log.record(at(action("Tied B"), T0 + timedelta(minutes=15 * 14)))
+        self.record(12, T0 + timedelta(hours=4), label="Wrote page")
+        until = T0 + timedelta(days=1)
+        seen = []
+        with patch.object(ab, "PENDING_EVENTS_LIMIT", 15):
+            for day in ("2026-11-16", "2026-11-17"):
+                pending = memory.pending_day(day, until)
+                seen.extend(e.text for e in pending.episodes)
+                summary = parse_consolidation(json.dumps({"summary": "A day."}), MagicMock(), pending, until)
+                self.assertTrue(memory.keep(summary))
+        self.assertEqual(len(seen), 28)
+        self.assertEqual(len(set(seen)), 28)                        # every moment once, none skipped
+        self.assertTrue(any("tied A" in text for text in seen))
+        self.assertTrue(any("tied B" in text for text in seen))
 
 
 class TestRunnerMemory(unittest.TestCase):
