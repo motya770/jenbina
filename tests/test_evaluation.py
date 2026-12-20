@@ -120,7 +120,21 @@ class TestScorer(unittest.TestCase):
             fallback_keys, fallback_places = scores[name]
             self.assertEqual(fallback_keys.correct, keys.correct, name)
             self.assertEqual(fallback_places.correct, places.correct, name)
-            self.assertEqual([m.text for m in fallback_keys.misses], [m.text for m in keys.misses], name)
+            # Not just the totals: the same answer as the heuristics on every case.
+            self.assertEqual([m.to_dict() for m in fallback_keys.misses], [m.to_dict() for m in keys.misses])
+            self.assertEqual([m.to_dict() for m in fallback_places.misses], [m.to_dict() for m in places.misses])
+
+    def test_the_fallback_answers_what_the_heuristics_answer_case_by_case(self):
+        from core.evaluation.crediting import DECISION_VARIANTS, current_resolvers, decision_resolvers
+        text_key, text_place = current_resolvers()
+        decision_key, decision_place = decision_resolvers()
+        variants = {name: make for name, make in DECISION_VARIANTS}
+        for name in ("fields missing", "fields invalid"):
+            make = variants[name] or (lambda case: case.decision)
+            for case in ACTION_CASES:
+                decision = make(case)
+                self.assertEqual(decision_key(dict(decision)), text_key(case.text), (name, case.text))
+                self.assertEqual(decision_place(dict(decision)), text_place(case.text), (name, case.text))
 
     def test_a_decision_variant_is_built_per_case(self):
         seen = []
