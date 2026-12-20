@@ -45,6 +45,7 @@ from core.timeline import (
     record_thought,
     snapshot_goals,
 )
+from core.timeline.recording import next_step_description
 
 
 # ---------------------------------------------------------------------------
@@ -509,18 +510,22 @@ def plan_evidence(decision: dict, matched_action, outcome, location, urgent) -> 
     In the described world what she attempted is what was credited
     (``matched_action``). In a real world the attempt is the key of the
     action the world ran and the credit only what the bridge says happened
-    (``outcome.need_key``, ``None`` when it failed).
+    (``outcome.need_key``, ``None`` when it failed), and ``world_ok`` says
+    whether it happened at all (``outcome.ok``); ``None`` in the described world.
     """
+    world_ok = None
     if outcome is not None:
         action = getattr(outcome, "action", None)
         attempted = getattr(action, "need_key", None) if action is not None else None
         credited = outcome.need_key
+        ok = getattr(outcome, "ok", None)
+        world_ok = bool(ok) if ok is not None else credited is not None
     else:
         attempted = credited = matched_action
     return StepEvidence(
         attempted_key=attempted, credited_key=credited, location=location,
         defer_reason=defer_reason((decision or {}).get("plan_defer_reason")),
-        urgent=dict(urgent or {}),
+        urgent=dict(urgent or {}), world_ok=world_ok,
     )
 
 
@@ -1119,7 +1124,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             if replan_result is not None:
                 record_replan(event_log, replan_result)
                 print(f"  Replanned: {replan_result.goal_description}")
-                print(f"  New first step: {replan_result.steps[0].description}")
+                print(f"  Next step: {next_step_description(replan_result)}")
 
             if person.goal_system is not None:
                 for idx, goal in enumerate(person.goal_system.goals):

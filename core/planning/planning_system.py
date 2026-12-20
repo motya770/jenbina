@@ -15,13 +15,15 @@ How a step is judged (``evaluate_step``):
   (and she is at the destination), not when satisfaction merely did not drop.
 * Without structure (or without evidence) the decision's ``plan_step`` claim,
   else the text hint, decides as before, and a followed step is completed
-  when overall satisfaction did not drop.
+  when overall satisfaction did not drop and, when a real world reported an
+  outcome (``StepEvidence.world_ok``), the world says the action happened.
 
 A step she did not follow is a deferral with a reason from ``DEFER_REASONS``.
 An ``urgent_need`` deferral confirmed by her needs (``urgent_needs``, and
 what she did serves one of them) suspends the plan without counting against
-it; it resumes when she follows the step again. Every other deferral counts
-toward ``OVERRIDE_THRESHOLD``, and ``plan_obsolete`` asks for a replan at
+it, and its cycles do not count toward being stuck; it resumes when she
+follows the step again. Every other deferral counts toward
+``OVERRIDE_THRESHOLD``, and ``plan_obsolete`` asks for a replan at
 once. A replan keeps the completed steps.
 """
 import time
@@ -46,6 +48,15 @@ HORIZON_ORDER = {"short_term": 0, "mid_term": 1, "long_term": 2}
 
 def _canonical(value: str) -> str:
     return " ".join(str(value).replace("\u2019", "'").split()).lower()
+
+
+def step_text(value) -> Optional[str]:
+    """``value`` as a step's text when it is a non-empty string, else ``None``
+    (null, a number, a list and blank text alike)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
 
 
 def valid_category(value, categories: Sequence[str]) -> Optional[str]:
@@ -118,12 +129,15 @@ class StepEvidence:
     only what the bridge says happened). ``location``: where she is after
     acting. ``defer_reason``: the decision's reason for setting the step
     aside. ``urgent``: her urgent needs when she decided (``urgent_needs``).
+    ``world_ok``: in a real world, whether the world says the action
+    happened; ``None`` in the described world (no world reports an outcome).
     """
     attempted_key: Optional[str] = None
     credited_key: Optional[str] = None
     location: Optional[str] = None
     defer_reason: Optional[str] = None
     urgent: Dict[str, float] = field(default_factory=dict)
+    world_ok: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +159,18 @@ class PlanStep:
     action_category: Optional[str] = None
     destination: Optional[str] = None
 
+    def __post_init__(self):
+        # The texts are always strings: a hint without usable text falls back
+        # to the description (and the other way round), so nothing that reads
+        # them (evaluate_step, the prompts) can fail on them. Builders drop a
+        # step without a usable description before it gets here
+        # (``PlanStep.restore``, ``PlanningSystem._build_steps``).
+        description = step_text(self.description)
+        hint = step_text(self.action_hint)
+        self.description = description or hint or ""
+        self.action_hint = hint or description or ""
+        self.expected_outcome = step_text(self.expected_outcome) or ""
+
     @property
     def has_structure(self) -> bool:
         return bool(self.action_category or self.destination)
@@ -165,8 +191,19 @@ class PlanStep:
     @classmethod
     def from_dict(cls, data: dict) -> "PlanStep":
         # A step saved before a field existed gets its default.
+        # A missing hint or outcome is filled in like an unusable one.
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        values = {k: v for k, v in data.items() if k in known}
+        values.setdefault("action_hint", None)
+        values.setdefault("expected_outcome", "")
+        return cls(**values)
+
+    @classmethod
+    def restore(cls, data) -> Optional["PlanStep"]:
+        """A saved step, or ``None`` when it has no usable description."""
+        if not isinstance(data, dict) or step_text(data.get("description")) is None:
+            return None
+        return cls.from_dict(data)
 
 
 @dataclass
@@ -253,7 +290,24 @@ class Plan:
             deferrals=dict(data.get("deferrals") or {}),
             replan_reason=data.get("replan_reason", "") or "",
         )
-        plan.steps = [PlanStep.from_dict(s) for s in data.get("steps", [])]
+        # A saved step without a usable description is dropped; the index
+        # keeps pointing at the same step (or at the one after a dropped one).
+        steps, dropped = [], False
+        for position, saved in enumerate(data.get("steps") or []):
+            step = PlanStep.restore(saved)
+            if step is not None:
+                steps.append(step)
+                continue
+            dropped = True
+            if position < plan.current_step_index:
+                plan.current_step_index -= 1
+        plan.steps = steps
+        if dropped and plan.status == "active":
+            if not 0 <= plan.current_step_index < len(steps):
+                # Nothing usable is left to do: the plan cannot go on.
+                plan.status = "failed"
+            elif steps[plan.current_step_index].status == "pending":
+                steps[plan.current_step_index].status = "active"
         return plan
 
 
@@ -384,16 +438,17 @@ class PlanningSystem:
     def _build_steps(self, steps_data: list, categories: Sequence[str], places: Sequence[str]) -> List[PlanStep]:
         steps = []
         for item in steps_data[:6]:
-            if not isinstance(item, dict) or "description" not in item:
+            description = step_text(item.get("description")) if isinstance(item, dict) else None
+            if description is None:
                 continue
             try:
                 cycles = max(1, min(5, int(item.get("estimated_cycles", 2))))
             except (TypeError, ValueError):
                 cycles = 2
             steps.append(PlanStep(
-                description=item["description"],
-                action_hint=item.get("action_hint", item["description"]),
-                expected_outcome=item.get("expected_outcome", ""),
+                description=description,
+                action_hint=step_text(item.get("action_hint")) or description,
+                expected_outcome=step_text(item.get("expected_outcome")) or "",
                 estimated_cycles=cycles,
                 action_category=valid_category(item.get("action_category"), categories),
                 destination=valid_place(item.get("destination"), places),
@@ -535,10 +590,6 @@ class PlanningSystem:
             hint_lower = step.action_hint.lower()
             action_matched = hint_lower in action_lower or action_lower in hint_lower
 
-        if action_matched or not structured:
-            # Unstructured steps keep counting every cycle, as before.
-            step.actual_cycles += 1
-
         reason = None
         excused = False
         if action_matched:
@@ -549,7 +600,8 @@ class PlanningSystem:
                     step.action_category is None or evidence.credited_key == step.action_category)
             else:
                 sat_delta = experience.overall_satisfaction_after - experience.overall_satisfaction_before
-                done = sat_delta >= 0
+                # In a real world only what the world says happened completes it.
+                done = sat_delta >= 0 and (evidence is None or evidence.world_ok is not False)
             if done:
                 plan.advance()
                 status = "step_completed"
@@ -575,6 +627,12 @@ class PlanningSystem:
                 if reason == PLAN_OBSOLETE:
                     plan.replan_reason = "the plan no longer makes sense"
                 status = "step_overridden"
+
+        # A followed step counts the cycle; an unstructured step also counts
+        # the ones set aside (as before), except an excused suspension, which
+        # never counts toward being stuck.
+        if action_matched or (not structured and not excused):
+            step.actual_cycles += 1
 
         self.last_evaluation = {
             "result": status, "followed": bool(action_matched), "claim": claim, "reason": reason,

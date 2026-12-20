@@ -79,6 +79,23 @@ class TestOutcomeAndSurprise(unittest.TestCase):
         self.assertEqual(full_needs({"hunger": 99.5, "purpose": 99.5, "love": 60.0},
                                     {"hunger": 100.0, "purpose": 200.0}), ["hunger"])
 
+    def test_full_needs_agree_with_improved_needs_at_the_boundary(self):
+        # Exactly one point of room: a one-point gain counts as improved, so
+        # the need is not full and a missed prediction about it is scored.
+        at_boundary = 100.0 - IMPROVED_EPSILON
+        self.assertEqual(improved_needs({"hunger": at_boundary}, {"hunger": 100.0}), ["hunger"])
+        self.assertEqual(full_needs({"hunger": at_boundary}, {"hunger": 100.0}), [])
+        # Less than one point of room: no gain of a point is possible.
+        self.assertEqual(full_needs({"hunger": at_boundary + 0.01}, {"hunger": 100.0}), ["hunger"])
+        self.assertEqual(full_needs({"hunger": 100.0}, {"hunger": 100.0}), ["hunger"])
+
+    def test_a_missed_prediction_with_one_point_of_room_does_not_hold(self):
+        prediction = Prediction(("hunger",), 0.9)
+        seen = Outcome(performed=True, credited=True, improved=())
+        c = compare(prediction, seen, full_needs({"hunger": 99.0}, {"hunger": 100.0}))
+        self.assertFalse(c.held)
+        self.assertEqual(c.missed, ("hunger",))
+
     def test_a_confident_prediction_that_came_true_is_no_surprise(self):
         _, _, c = checked(chance=1.0)
         self.assertTrue(c.held)

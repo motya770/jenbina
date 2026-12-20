@@ -499,6 +499,41 @@ class TestGoalSystemMilestone:
 
         assert goal.status == "active"
 
+    def test_milestone_ignores_experiences_whose_ids_name_another_goal(self):
+        llm = make_mock_llm(json.dumps({"achieved": True}))
+        gs = GoalSystem(llm)
+        goal = make_goal(progress=0.9, recommended_actions=["eat food"])
+        other = make_goal(description="Other goal", recommended_actions=["read"])
+        gs.goals.extend([goal, other])
+
+        # The text matches the goal, but the decision named another goal, or none.
+        gs._last_experiences = [
+            make_experience(action_taken="eat food", goal_ids=[other.id]),
+            make_experience(action_taken="eat food", goal_ids=[]),
+        ]
+        gs.check_milestone(goal)
+
+        llm.invoke.assert_not_called()
+        assert goal.status == "active"
+
+    def test_milestone_uses_named_ids_and_falls_back_to_text_without_them(self):
+        llm = make_mock_llm(json.dumps({"achieved": False}))
+        gs = GoalSystem(llm)
+        goal = make_goal(progress=0.9, recommended_actions=["eat food"])
+        gs.goals.append(goal)
+
+        gs._last_experiences = [
+            make_experience(action_taken="write a poem", goal_ids=[goal.id]),
+            make_experience(action_taken="eat food", goal_ids=None),
+            make_experience(action_taken="eat food", goal_ids=["g-unknown"]),
+            make_experience(action_taken="eat food", goal_ids=[]),
+        ]
+        gs.check_milestone(goal)
+
+        prompt = llm.invoke.call_args[0][0][0].content
+        assert "write a poem" in prompt
+        assert prompt.count("Action: eat food") == 2
+
     def test_milestone_no_related_experiences(self):
         llm = make_mock_llm()
         gs = GoalSystem(llm)

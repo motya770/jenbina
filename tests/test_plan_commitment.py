@@ -123,6 +123,57 @@ class TestStructuredSteps(unittest.TestCase):
         self.assertEqual(step.description, "d")
 
 
+class TestMalformedStepTexts(unittest.TestCase):
+    """A planner answer or a saved step with unusable texts never breaks a beat."""
+
+    def test_a_planner_answer_with_unusable_texts_is_cleaned(self):
+        llm = llm_answering({"steps": [
+            {"description": "Walk to the store", "action_hint": None, "expected_outcome": None},
+            {"description": None, "action_hint": "eat"},
+            {"description": "   ", "action_hint": "eat"},
+            {"description": 7, "action_hint": "eat"},
+            {"description": "Eat", "action_hint": ["eat"], "expected_outcome": 3},
+        ]})
+        plan = PlanningSystem(llm).create_plan("Eat well", 0, {}, {}, {}, [], places=PLACES)
+        self.assertEqual([(s.description, s.action_hint, s.expected_outcome) for s in plan.steps],
+                         [("Walk to the store", "Walk to the store", ""), ("Eat", "Eat", "")])
+
+    def test_a_restored_step_with_unusable_texts_cannot_break_a_beat(self):
+        saved = {"plans": [{
+            "goal_description": "Get food", "goal_id": 0, "current_step_index": 2, "status": "active",
+            "steps": [
+                {"description": "Done before", "action_hint": "x", "status": "completed"},
+                {"description": None, "action_hint": "lost", "status": "completed"},
+                {"description": "Walk to store", "action_hint": None, "expected_outcome": None,
+                 "status": "active"},
+            ],
+        }]}
+        system = PlanningSystem.from_dict(saved, MagicMock())
+        plan = system.plans[0]
+        self.assertEqual([s.description for s in plan.steps], ["Done before", "Walk to store"])
+        self.assertEqual(plan.current_step_index, 1)
+        step = plan.steps[1]
+        self.assertEqual((step.action_hint, step.expected_outcome), ("Walk to store", ""))
+        self.assertIn("Suggested action: Walk to store", system.format_plan_for_prompt(urgent={}))
+        self.assertIn("Walk to store", system.format_intention())
+        # The text fallback (no claim, no evidence) reads the hint.
+        self.assertEqual(system.evaluate_step(experience("walk to store", None, 50, 51)), "step_completed")
+
+    def test_a_plan_whose_current_step_has_no_text_moves_on_or_fails(self):
+        saved = {"goal_description": "Get food", "goal_id": 0, "current_step_index": 0, "status": "active",
+                 "steps": [{"description": None, "action_hint": "h", "status": "active"},
+                           {"description": "Eat", "action_hint": "eat", "status": "pending"}]}
+        plan = Plan.from_dict(saved)
+        self.assertEqual((plan.current_step_index, plan.get_current_step().description), (0, "Eat"))
+        self.assertEqual(plan.steps[0].status, "active")
+        nothing = Plan.from_dict(dict(saved, steps=[{"description": "", "action_hint": None}]))
+        self.assertEqual((nothing.steps, nothing.status), ([], "failed"))
+
+    def test_a_step_made_directly_always_has_text(self):
+        step = PlanStep("Eat", None, None)
+        self.assertEqual((step.action_hint, step.expected_outcome), ("Eat", ""))
+
+
 class TestFollowingIsCheckedByStructure(unittest.TestCase):
     def test_doing_the_step_completes_it_whatever_the_claim(self):
         plan = structured_plan(("Have lunch", "eat", None), ("Rest", "rest", None))
@@ -231,6 +282,22 @@ class TestHonestDeferral(unittest.TestCase):
         self.assertEqual(new.goal_horizon, "short_term")
         self.assertEqual(self.system.get_current_step(), (new, new.steps[1]))
 
+    def test_an_excused_suspension_never_makes_an_unstructured_step_stuck(self):
+        plan = Plan("Get food", 0)
+        plan.steps = [PlanStep("Walk to store", "walk to store", "", estimated_cycles=1, status="active")]
+        system = system_with(plan)
+        urgent = StepEvidence("eat", "eat", "Jenbina's House", defer_reason="urgent_need", urgent={"hunger": 30.0})
+        for _ in range(5):
+            self.assertEqual(system.evaluate_step(experience("eat soup", "defer"), urgent), "step_suspended")
+        self.assertEqual(plan.steps[0].actual_cycles, 0)
+        self.assertIsNone(system.check_for_replan({}, {}))
+        system.llm.invoke.assert_not_called()
+        self.assertEqual(plan.status, "active")
+        # A deferral that is not excused still counts, as before.
+        system.evaluate_step(experience("eat soup", "defer"),
+                             StepEvidence("eat", "eat", "Jenbina's House", defer_reason="not_possible"))
+        self.assertEqual(plan.steps[0].actual_cycles, 1)
+
     def test_urgent_needs_come_from_her_own_needs(self):
         needs = MaslowNeedsSystem()
         for need in needs.needs.values():
@@ -304,6 +371,35 @@ class TestEvidenceAndFinishing(unittest.TestCase):
         self.assertEqual((evidence.attempted_key, evidence.credited_key), ("work_on_goals", None))
         unclear = SimpleNamespace(action=None, need_key=None)
         self.assertIsNone(plan_evidence({"plan_defer_reason": 7}, None, unclear, "Home", {}).attempted_key)
+
+    def test_a_failed_real_world_action_never_completes_an_unstructured_step(self):
+        def one_step_plan():
+            plan = Plan("Build a hut", 0, goal_horizon="short_term")
+            plan.steps = [PlanStep("Chop wood", "chop wood", "", status="active")]   # no structure
+            return plan, system_with(plan)
+
+        action = SimpleNamespace(need_key="work_on_goals")
+        failed = SimpleNamespace(ok=False, action=action, need_key=None)
+        evidence = plan_evidence({"plan_step": "follow"}, None, failed, "Forest", {})
+        self.assertIs(evidence.world_ok, False)
+        plan, system = one_step_plan()
+        # She claims to follow and her satisfaction did not drop, but the bridge says it failed.
+        self.assertEqual(system.evaluate_step(experience("chop wood", "follow", 50, 50), evidence),
+                         "step_in_progress")
+        self.assertEqual((plan.status, plan.current_step_index), ("active", 0))
+
+        done = SimpleNamespace(ok=True, action=action, need_key="work_on_goals")
+        plan, system = one_step_plan()
+        self.assertEqual(system.evaluate_step(experience("chop wood", "follow", 50, 50),
+                                              plan_evidence({}, None, done, "Forest", {})), "step_completed")
+        self.assertEqual(plan.status, "completed")
+
+        # The described world reports no outcome: the old rule stands.
+        described = plan_evidence({}, None, None, "Jenbina's House", {})
+        self.assertIsNone(described.world_ok)
+        plan, system = one_step_plan()
+        self.assertEqual(system.evaluate_step(experience("chop wood", "follow", 50, 50), described),
+                         "step_completed")
 
     def test_finishing_reaches_a_short_term_goal_and_advances_a_longer_one(self):
         goals = GoalSystem(MagicMock())

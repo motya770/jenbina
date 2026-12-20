@@ -10,9 +10,9 @@ or unusable is ``None`` ("no prediction"), never a guess. After the outcome is
 known, ``compare`` measures it against what actually happened and gives a
 surprise score in [0, 1]. Everything here is pure: no LLM, no clock.
 
-Surprise, with P the predicted needs that could still rise (a need already
-within ``IMPROVED_EPSILON`` of its ceiling is left out: it could not improve
-whatever she did), A the needs that rose by at least ``IMPROVED_EPSILON``
+Surprise, with P the predicted needs that could still rise (a need with less
+than ``IMPROVED_EPSILON`` of room below its ceiling is left out: it could not
+rise by that much whatever she did), A the needs that rose by at least ``IMPROVED_EPSILON``
 and c the chance she gave:
 
 * ``missed`` = |P - A| / |P| (0 when P is empty): what she expected that did
@@ -119,11 +119,13 @@ def improved_needs(before: Mapping[str, float], after: Mapping[str, float],
 
 def full_needs(before: Mapping[str, float], ceilings: Mapping[str, float],
                epsilon: float = IMPROVED_EPSILON) -> list:
-    """Needs within ``epsilon`` of their ceiling: they could not rise."""
+    """Needs with less than ``epsilon`` of room below their ceiling: they could
+    not rise by ``epsilon`` (what ``improved_needs`` counts as a gain). A need
+    with exactly ``epsilon`` of room can still rise, so it is scored."""
     full = []
     for name, value in (before or {}).items():
         try:
-            if float(value) >= float(ceilings.get(name, 100.0)) - epsilon:
+            if float(value) + epsilon > float(ceilings.get(name, 100.0)):
                 full.append(name)
         except (TypeError, ValueError):
             continue

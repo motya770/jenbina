@@ -236,6 +236,17 @@ class TestRecording(unittest.TestCase):
         self.assertIsNone(record_replan(self.log, None))
         self.assertEqual(record_plan_finished(self.log, plan).title, "Plan finished: g")
 
+    def test_a_replan_names_the_current_step_not_a_completed_one(self):
+        from core.planning.planning_system import Plan, PlanStep
+        done = PlanStep("buy bread", "walk to bakery", "", status="completed")
+        new = PlanStep("make toast", "toast bread", "", status="active")
+        plan = Plan(goal_description="g", goal_id=0, steps=[done, new], current_step_index=1)
+        self.assertEqual(record_replan(self.log, plan).title, "Replanned: g, first step make toast")
+        # A plan without get_current_step: the first step not completed.
+        loose = SimpleNamespace(goal_description="g", steps=[
+            SimpleNamespace(description="s1", status="completed"), SimpleNamespace(description="s2")])
+        self.assertEqual(record_replan(self.log, loose).title, "Replanned: g, first step s2")
+
 
 class TestBuildTimeline(unittest.TestCase):
     def test_sleep_wake_and_gap_appear_in_her_day(self):
