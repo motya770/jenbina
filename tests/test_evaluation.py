@@ -108,8 +108,7 @@ class TestScorer(unittest.TestCase):
         self.assertEqual(keys.total, len(ACTION_CASES))
         self.assertGreaterEqual(keys.accuracy, KEY_BASELINE[0] / KEY_BASELINE[1])
         self.assertGreaterEqual(places.accuracy, DESTINATION_BASELINE[0] / DESTINATION_BASELINE[1])
-        missed = {miss.text for miss in keys.misses}
-        self.assertIn("Read a book at home", missed)   # a known mistake, measured
+        self.assertEqual((keys.errors, places.errors), (0, 0))
 
     def test_the_decision_resolver_uses_the_fields_and_falls_back_to_the_text(self):
         keys, places = score_current()
