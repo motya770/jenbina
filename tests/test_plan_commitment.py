@@ -123,6 +123,57 @@ class TestStructuredSteps(unittest.TestCase):
         self.assertEqual(step.description, "d")
 
 
+class TestMalformedStepTexts(unittest.TestCase):
+    """A planner answer or a saved step with unusable texts never breaks a beat."""
+
+    def test_a_planner_answer_with_unusable_texts_is_cleaned(self):
+        llm = llm_answering({"steps": [
+            {"description": "Walk to the store", "action_hint": None, "expected_outcome": None},
+            {"description": None, "action_hint": "eat"},
+            {"description": "   ", "action_hint": "eat"},
+            {"description": 7, "action_hint": "eat"},
+            {"description": "Eat", "action_hint": ["eat"], "expected_outcome": 3},
+        ]})
+        plan = PlanningSystem(llm).create_plan("Eat well", 0, {}, {}, {}, [], places=PLACES)
+        self.assertEqual([(s.description, s.action_hint, s.expected_outcome) for s in plan.steps],
+                         [("Walk to the store", "Walk to the store", ""), ("Eat", "Eat", "")])
+
+    def test_a_restored_step_with_unusable_texts_cannot_break_a_beat(self):
+        saved = {"plans": [{
+            "goal_description": "Get food", "goal_id": 0, "current_step_index": 2, "status": "active",
+            "steps": [
+                {"description": "Done before", "action_hint": "x", "status": "completed"},
+                {"description": None, "action_hint": "lost", "status": "completed"},
+                {"description": "Walk to store", "action_hint": None, "expected_outcome": None,
+                 "status": "active"},
+            ],
+        }]}
+        system = PlanningSystem.from_dict(saved, MagicMock())
+        plan = system.plans[0]
+        self.assertEqual([s.description for s in plan.steps], ["Done before", "Walk to store"])
+        self.assertEqual(plan.current_step_index, 1)
+        step = plan.steps[1]
+        self.assertEqual((step.action_hint, step.expected_outcome), ("Walk to store", ""))
+        self.assertIn("Suggested action: Walk to store", system.format_plan_for_prompt(urgent={}))
+        self.assertIn("Walk to store", system.format_intention())
+        # The text fallback (no claim, no evidence) reads the hint.
+        self.assertEqual(system.evaluate_step(experience("walk to store", None, 50, 51)), "step_completed")
+
+    def test_a_plan_whose_current_step_has_no_text_moves_on_or_fails(self):
+        saved = {"goal_description": "Get food", "goal_id": 0, "current_step_index": 0, "status": "active",
+                 "steps": [{"description": None, "action_hint": "h", "status": "active"},
+                           {"description": "Eat", "action_hint": "eat", "status": "pending"}]}
+        plan = Plan.from_dict(saved)
+        self.assertEqual((plan.current_step_index, plan.get_current_step().description), (0, "Eat"))
+        self.assertEqual(plan.steps[0].status, "active")
+        nothing = Plan.from_dict(dict(saved, steps=[{"description": "", "action_hint": None}]))
+        self.assertEqual((nothing.steps, nothing.status), ([], "failed"))
+
+    def test_a_step_made_directly_always_has_text(self):
+        step = PlanStep("Eat", None, None)
+        self.assertEqual((step.action_hint, step.expected_outcome), ("Eat", ""))
+
+
 class TestFollowingIsCheckedByStructure(unittest.TestCase):
     def test_doing_the_step_completes_it_whatever_the_claim(self):
         plan = structured_plan(("Have lunch", "eat", None), ("Rest", "rest", None))
