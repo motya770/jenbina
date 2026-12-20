@@ -90,6 +90,11 @@ class BeatRecord:
     episodes_available: int = 0
     day_summary: str = ""
     look_back_calls: int = 0
+    # Why the look back of this step wrote no summary for a day that had one
+    # pending ("" when it did, or had nothing to summarise): the exception the
+    # LLM call raised, or that its answer was unusable. The host logs it and
+    # carries the day into the next summary; the replay keeps it visible.
+    look_back_error: str = ""
     # What she expected of the action and how it compared (beats): whether
     # the decision carried a usable prediction, its chance, whether it held
     # and the surprise (``None`` without a comparison); lessons reinforced or
@@ -366,7 +371,11 @@ def _look_back(person, llm, memory, event_log, asked, now: datetime, record: Bea
         summary = look_back(pending, llm, now) if pending is not None else None
     except UnknownPromptError:
         raise
-    except Exception:  # noqa: BLE001 - the host logs it and summarises the day next time
+    except Exception as err:  # noqa: BLE001 - the host logs it and summarises the day next time
+        record.look_back_error = f"{type(err).__name__}: {err}"[:200]
+        return
+    if pending is not None and summary is None:
+        record.look_back_error = "no usable summary in the answer"
         return
     if summary is None or not memory.keep(summary):
         return

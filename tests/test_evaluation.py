@@ -420,6 +420,26 @@ class TestReplay(unittest.TestCase):
                 self.assertEqual(len(result.recall_seconds), len(beats))
                 self.assertLess(max(result.recall_seconds), 0.5)
 
+    def test_a_failed_day_summary_is_recorded_not_lost(self):
+        class Failing(ScriptedLLM):
+            def _answer_consolidate(self, text, rng):
+                raise RuntimeError("the summary service is down")
+
+        result = replay(48, seed=0, minutes_per_beat=60, llm=Failing(0))
+        memory = compute_metrics(result.records).memory
+        self.assertEqual(memory["day_summaries_written"], 0)
+        self.assertEqual(memory["look_back_failures"], 2)
+        self.assertTrue(all("RuntimeError: the summary service is down" in e for e in memory["look_back_errors"]))
+        self.assertEqual(compute_metrics(result.records).robustness["failed_beats"], 0)
+
+        class Garbled(ScriptedLLM):
+            def _answer_consolidate(self, text, rng):
+                return "not a summary"
+
+        memory = compute_metrics(replay(48, seed=0, minutes_per_beat=60, llm=Garbled(0)).records).memory
+        self.assertEqual(memory["day_summaries_written"], 0)
+        self.assertGreater(memory["look_back_failures"], 0)
+
     def test_predictions_are_checked_and_learned_from_within_bounds(self):
         # Most decisions predict and most predictions hold; one in ten or so
         # is unusable, so the path without a prediction keeps being exercised.
@@ -546,7 +566,12 @@ class TestMetricFunctions(unittest.TestCase):
         self.assertEqual(compute_metrics(records).memory, {
             "episodes_available": 12, "day_summaries_written": 1, "summary_days": ["2026-11-16"],
             "recall_share": 0.667, "recalled_per_beat_mean": 3.0, "look_back_calls": 1,
+            "look_back_failures": 0, "look_back_errors": [],
         })
+        records.append(record(4, kind="sleep", look_back_calls=1, look_back_error="RuntimeError: down"))
+        memory = compute_metrics(records).memory
+        self.assertEqual((memory["look_back_failures"], memory["look_back_errors"]), (1, ["T4: RuntimeError: down"]))
+        self.assertRegex(format_table({"memory": memory}), r"memory.look_back_errors +T4: RuntimeError: down")
 
     def test_predictions(self):
         records = [
