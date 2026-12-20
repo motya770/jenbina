@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
 from core.heartbeat.being import BeingStateError
-from core.heartbeat.host import _PROCESS_HOST, JenbinaHost, NotHostingError, process_host
+from core.heartbeat.host import (
+    _PROCESS_HOST, ChatRefused, JenbinaHost, NotHostingError, process_host,
+)
 from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAIT, WAKE, RhythmConfig, Step,
 )
@@ -875,6 +877,49 @@ class TestTurnsAndStepOnce(HostCase):
         key = self.host.person_key({"id": 3, "display_name": "Ann"})
         self.assertNotEqual(key, "user:3")
         self.assertNotIn(key, self.host.person.conversations)
+
+    def test_a_turn_refused_by_admit_neither_wakes_her_nor_takes_attention(self):
+        self.put_to_sleep(self.now)
+        with self.assertRaises(ChatRefused) as refused:
+            with self.host.chat_turn(ANN, admit=lambda: "Come back later"):
+                self.fail("a refused turn must not run")
+        self.assertEqual(refused.exception.notice, "Come back later")
+        self.assertEqual(self.host.situation.phase, ASLEEP)
+        self.assertIsNone(self.host.situation.last_chat_at)
+        with self.host.chat_turn(ANN, admit=lambda: None) as turn:
+            self.assertTrue(turn.woken)
+
+    def test_two_pages_with_one_message_left_cannot_both_pass_the_limit(self):
+        kept = []                                       # the messages stored inside a turn
+        admit = lambda: "limit" if len(kept) >= 1 else None
+        inside, release = threading.Event(), threading.Event()
+        outcomes = []
+
+        def first():
+            with self.host.chat_turn(ANN, admit=admit):
+                inside.set()
+                release.wait(5)
+                kept.append("one")
+            outcomes.append("first sent")
+
+        def second():
+            try:
+                with self.host.chat_turn(ANN, admit=admit):
+                    kept.append("two")
+                outcomes.append("second sent")
+            except ChatRefused:
+                outcomes.append("second refused")
+
+        a = threading.Thread(target=first)
+        a.start()
+        self.assertTrue(inside.wait(5))
+        b = threading.Thread(target=second)
+        b.start()                                       # passed the early check; waits for the lock
+        release.set()
+        a.join(5)
+        b.join(5)
+        self.assertEqual(kept, ["one"])
+        self.assertCountEqual(outcomes, ["first sent", "second refused"])
 
     def test_a_turn_carries_how_she_addresses_the_person(self):
         with self.host.chat_turn({"id": 2, "display_name": "  Ann "}) as turn:

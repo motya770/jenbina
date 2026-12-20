@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.auth.user_db import UserDatabase
 from core.interaction.guardrails import BLOCKED_MESSAGE_TYPE
 from core.interaction.usage_limits import (
+    COUNT_UNAVAILABLE_NOTICE,
     DEFAULT_MAX_MESSAGE_CHARS,
     DEFAULT_MAX_MESSAGES_PER_DAY,
     email_allowed,
@@ -110,9 +111,11 @@ class TestCountRecentMessages(unittest.TestCase):
 
 
 class TestChatRefusal(unittest.TestCase):
-    def _run(self, text, admin=False, sent=0, env=None):
+    def _run(self, text, admin=False, sent=0, env=None, count_error=None):
         db = MagicMock()
         db.count_recent_messages.return_value = sent
+        if count_error is not None:
+            db.count_recent_messages.side_effect = count_error
         st = MagicMock()
         st.session_state = _FakeSessionState(current_user={"id": 7}, user_db=db)
         limits = load_limits(env or {"JENBINA_MAX_MESSAGE_CHARS": "10",
@@ -138,6 +141,25 @@ class TestChatRefusal(unittest.TestCase):
 
     def test_empty_input(self):
         self.assertIsNone(self._run("")[0])
+
+    def test_an_unreadable_count_refuses_for_now_and_logs_its_type(self):
+        import sqlite3
+        with self.assertLogs("jenbina.chat", level="WARNING") as logs:
+            notice, _ = self._run("hi", count_error=sqlite3.OperationalError("database is locked"))
+        self.assertEqual(notice, COUNT_UNAVAILABLE_NOTICE)
+        self.assertIn("OperationalError", "\n".join(logs.output))
+
+    def test_an_unreadable_count_does_not_matter_without_a_daily_limit_or_for_the_admin(self):
+        unlimited = {"JENBINA_MAX_MESSAGE_CHARS": "10", "JENBINA_MAX_MESSAGES_PER_USER_PER_DAY": "0"}
+        notice, db = self._run("hi", env=unlimited, count_error=RuntimeError("down"))
+        self.assertIsNone(notice)
+        db.count_recent_messages.assert_not_called()
+        notice, _ = self._run("hi", admin=True, count_error=RuntimeError("down"))
+        self.assertIsNone(notice)
+
+    def test_the_length_check_works_while_the_database_is_down(self):
+        notice, _ = self._run("x" * 11, count_error=RuntimeError("down"))
+        self.assertIn("10", notice)
 
 
 if __name__ == "__main__":

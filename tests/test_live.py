@@ -210,7 +210,13 @@ class TestHomeScreen(unittest.TestCase):
     def test_submitted_chat_uses_a_host_turn_and_shows_the_waiting_stage(self):
         st, host, mocks, _, turn, _ = self.run_home(message="hello")
         mocks["core.ui.chat.update_system_stage"].assert_called_with("turning to you…")
-        host.chat_turn.assert_called_once_with(st.session_state.current_user)
+        host.chat_turn.assert_called_once()
+        self.assertEqual(host.chat_turn.call_args.args, (st.session_state.current_user,))
+        # The limit is checked again under the mind lock, with the same message.
+        refusal = mocks["core.ui.chat.chat_refusal"]
+        refusal.reset_mock()
+        host.chat_turn.call_args.kwargs["admit"]()
+        refusal.assert_called_once_with("hello")
         mocks["core.ui.chat.handle_user_input"].assert_called_once_with(
             host.person, "chat llm", st.session_state.memory_manager, False, "hello", turn,
         )
@@ -246,6 +252,14 @@ class TestHomeScreen(unittest.TestCase):
         st, _, _, _, _, _ = self.run_home(notice="Too long")
         st.warning.assert_called_once_with("Too long")
         self.assertNotIn("chat_notice", st.session_state)
+
+    def test_a_message_refused_under_the_mind_lock_shows_the_same_notice(self):
+        from core.heartbeat.host import ChatRefused
+        st, host, mocks, _, _, _ = self.run_home(message="hello", chat_error=ChatRefused("Limit"))
+        host.chat_turn.assert_called_once()
+        mocks["core.ui.chat.handle_user_input"].assert_not_called()
+        self.assertEqual(st.session_state["chat_notice"], "Limit")
+        st.rerun.assert_called_once()
 
     def test_debug_mode_is_offered_to_the_admin_only(self):
         st, _, _, _, _, _ = self.run_home(admin=False)

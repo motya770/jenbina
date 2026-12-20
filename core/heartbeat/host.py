@@ -38,6 +38,14 @@ class NotHostingError(RuntimeError):
     """She is not (or no longer) living in this process."""
 
 
+class ChatRefused(Exception):
+    """A message refused under the mind lock; ``notice`` says why, kindly."""
+
+    def __init__(self, notice: str):
+        super().__init__(notice)
+        self.notice = notice
+
+
 _PROCESS_HOST = "_jenbina_process_host"
 
 
@@ -695,10 +703,22 @@ class JenbinaHost:
                         address_name(user))
 
     @contextmanager
-    def chat_turn(self, user: dict) -> Iterator[ChatTurn]:
+    def chat_turn(self, user: dict,
+                  admit: Callable[[], str | None] | None = None) -> Iterator[ChatTurn]:
+        """Her attention for one message, under the mind lock.
+
+        ``admit`` (optional) is asked under the lock, before she is woken or
+        anything of the message is kept: a notice it returns refuses the
+        message with ``ChatRefused``. Two pages sending at once are checked
+        one after the other, so a limit cannot be passed twice.
+        """
         with self.lock:
             if not self.hosting or not self.pulse():
                 raise NotHostingError("Jenbina is not living in this process.")
+            if admit is not None:
+                notice = admit()
+                if notice:
+                    raise ChatRefused(notice)
             now = self.clock()
             self._check_lost_time(now)
             woken = self.situation.phase == ASLEEP

@@ -25,6 +25,10 @@ DAILY_LIMIT_NOTICE = (
     "We've talked a lot today: you've reached the limit of {limit} messages "
     "in 24 hours. Come back a little later and we can carry on."
 )
+# The daily limit could not be checked (the message count could not be read).
+COUNT_UNAVAILABLE_NOTICE = (
+    "I can't take new messages for a moment. Please try again in a minute."
+)
 
 
 @dataclass(frozen=True)
