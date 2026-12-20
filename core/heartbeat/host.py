@@ -38,6 +38,14 @@ class NotHostingError(RuntimeError):
     """She is not (or no longer) living in this process."""
 
 
+class ChatRefused(Exception):
+    """A message refused under the mind lock; ``notice`` says why, kindly."""
+
+    def __init__(self, notice: str):
+        super().__init__(notice)
+        self.notice = notice
+
+
 _PROCESS_HOST = "_jenbina_process_host"
 
 
@@ -350,8 +358,13 @@ class JenbinaHost:
             self.stop()
 
     def _heart_loop(self) -> None:
+        # One failed pass must not end her heart. A lost lease or a stop
+        # request sets ``_stop``, which this loop still obeys.
         while not self._stop.wait(self.config.loop_period_seconds):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - keep beating; the next pass retries
+                logger.exception("Jenbina's heart pass raised; her heart keeps beating.")
 
     def _pulse_loop(self) -> None:
         while not self._stop.wait(self.config.loop_period_seconds):
@@ -411,7 +424,10 @@ class JenbinaHost:
                     if not self.config.sleep_enabled:
                         self._ask_look_back_at_day_boundary(now)
                     collapsed = self.person.maslow_needs.collapsed
-                    if not collapsed and self._take_step_request(now):
+                    # A collapse overrides a requested moment only when she can
+                    # sleep; kept awake, decide() never acts on it either.
+                    must_sleep = collapsed and self.config.sleep_enabled
+                    if not must_sleep and self._take_step_request(now):
                         self._beat(now)
                         return Step(BEAT, "requested")
                     step = decide(self.situation, now, self.config, collapsed=collapsed)
@@ -615,13 +631,25 @@ class JenbinaHost:
             logger.warning("Jenbina's look back on %s had no usable summary; trying again next time.", day)
             return
         with self.lock:
-            if not self.hosting or not self.autobiography.keep(summary, owner=self.owner):
+            if not self.hosting:
                 return
-            self._record(make_day_review(summary), self.clock())
-            narrative = getattr(self.person, "self_narrative", None)
-            if narrative is not None and summary.learned:
-                narrative.integrate_reflection(summary.learned)
-            self.save()
+            try:
+                kept = self.autobiography.keep(summary, owner=self.owner)
+            except Exception as err:  # noqa: BLE001 - nothing was kept: the day is carried over
+                logger.warning("Jenbina could not keep her look back on %s; it will be part of "
+                               "the next summary: %s: %s", day, type(err).__name__, err)
+                return
+            if not kept:
+                return
+            try:
+                self._record(make_day_review(summary), self.clock())
+                narrative = getattr(self.person, "self_narrative", None)
+                if narrative is not None and summary.learned:
+                    narrative.integrate_reflection(summary.learned)
+                self.save()
+            except Exception:  # noqa: BLE001 - the summary itself is kept
+                logger.exception("Jenbina kept her look back on %s but could not finish "
+                                 "recording it.", day)
 
     def _sleep_tick(self, now: datetime) -> None:
         s = self.situation
@@ -675,10 +703,22 @@ class JenbinaHost:
                         address_name(user))
 
     @contextmanager
-    def chat_turn(self, user: dict) -> Iterator[ChatTurn]:
+    def chat_turn(self, user: dict,
+                  admit: Callable[[], str | None] | None = None) -> Iterator[ChatTurn]:
+        """Her attention for one message, under the mind lock.
+
+        ``admit`` (optional) is asked under the lock, before she is woken or
+        anything of the message is kept: a notice it returns refuses the
+        message with ``ChatRefused``. Two pages sending at once are checked
+        one after the other, so a limit cannot be passed twice.
+        """
         with self.lock:
             if not self.hosting or not self.pulse():
                 raise NotHostingError("Jenbina is not living in this process.")
+            if admit is not None:
+                notice = admit()
+                if notice:
+                    raise ChatRefused(notice)
             now = self.clock()
             self._check_lost_time(now)
             woken = self.situation.phase == ASLEEP
@@ -739,6 +779,9 @@ class JenbinaHost:
                 and beats_today(self.situation, now) < self.config.max_beats_per_day)
 
     def step_once(self) -> str:
+        """Take one moment now. Returns "done", "failed", "asleep" (she was
+        asleep, or her collapsed body fell asleep instead), "daily_cap",
+        "busy" or "not_hosting"."""
         try:
             return self._step_once()
         finally:
@@ -756,9 +799,14 @@ class JenbinaHost:
             if self.situation.phase == ASLEEP:
                 return "asleep"
             now = self.clock()
+            self._check_lost_time(now)
+            if self.config.sleep_enabled and self.person.maslow_needs.collapsed:
+                # The same rule as the scheduled path: a collapsed body falls
+                # asleep instead of acting, however the moment was asked for.
+                self._fall_asleep(now, "collapsed")
+                return "asleep"
             if beats_today(self.situation, now) >= self.config.max_beats_per_day:
                 return "daily_cap"
-            self._check_lost_time(now)
             return "done" if self._beat(now) else "failed"
 
     def person_key(self, user: dict) -> str:

@@ -193,8 +193,13 @@ class BeingStore:
                    ORDER BY created_at DESC, id DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
+        return self._event_dicts(reversed(rows))
+
+    @staticmethod
+    def _event_dicts(rows) -> list[dict]:
+        """Rows of ``being_events`` as event dicts; unreadable dates are skipped."""
         events = []
-        for row in reversed(rows):
+        for row in rows:
             try:
                 created_at = datetime.fromisoformat(row["created_at"])
             except (TypeError, ValueError):
@@ -210,6 +215,25 @@ class BeingStore:
                 "detail": detail, "created_at": created_at,
             })
         return events
+
+    def get_events_between(self, after: datetime | None, until: datetime,
+                           limit: int | None = None) -> list[dict]:
+        """Events created after ``after`` (all, if ``None``) and up to
+        ``until``, oldest first, at most ``limit`` of the oldest; in
+        ``get_events`` format. Unlike ``get_events`` it is bounded by time,
+        not by how many newer events there are."""
+        clauses, params = ["created_at <= ?"], [until.isoformat()]
+        if after is not None:
+            clauses.append("created_at > ?")
+            params.append(after.isoformat())
+        sql = (f"SELECT id, kind, title, detail_json, created_at FROM being_events "
+               f"WHERE {' AND '.join(clauses)} ORDER BY created_at, id")
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return self._event_dicts(rows)
 
     def import_events(self, rows: list[dict]) -> int:
         """Copy a user's event rows, keeping their timestamps and content."""

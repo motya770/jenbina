@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
 from core.heartbeat.being import BeingStateError
-from core.heartbeat.host import _PROCESS_HOST, JenbinaHost, NotHostingError, process_host
+from core.heartbeat.host import (
+    _PROCESS_HOST, ChatRefused, JenbinaHost, NotHostingError, process_host,
+)
 from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAIT, WAKE, RhythmConfig, Step,
 )
@@ -876,9 +878,87 @@ class TestTurnsAndStepOnce(HostCase):
         self.assertNotEqual(key, "user:3")
         self.assertNotIn(key, self.host.person.conversations)
 
+    def test_a_turn_refused_by_admit_neither_wakes_her_nor_takes_attention(self):
+        self.put_to_sleep(self.now)
+        with self.assertRaises(ChatRefused) as refused:
+            with self.host.chat_turn(ANN, admit=lambda: "Come back later"):
+                self.fail("a refused turn must not run")
+        self.assertEqual(refused.exception.notice, "Come back later")
+        self.assertEqual(self.host.situation.phase, ASLEEP)
+        self.assertIsNone(self.host.situation.last_chat_at)
+        with self.host.chat_turn(ANN, admit=lambda: None) as turn:
+            self.assertTrue(turn.woken)
+
+    def test_two_pages_with_one_message_left_cannot_both_pass_the_limit(self):
+        kept = []                                       # the messages stored inside a turn
+        admit = lambda: "limit" if len(kept) >= 1 else None
+        inside, release = threading.Event(), threading.Event()
+        outcomes = []
+
+        def first():
+            with self.host.chat_turn(ANN, admit=admit):
+                inside.set()
+                release.wait(5)
+                kept.append("one")
+            outcomes.append("first sent")
+
+        def second():
+            try:
+                with self.host.chat_turn(ANN, admit=admit):
+                    kept.append("two")
+                outcomes.append("second sent")
+            except ChatRefused:
+                outcomes.append("second refused")
+
+        a = threading.Thread(target=first)
+        a.start()
+        self.assertTrue(inside.wait(5))
+        b = threading.Thread(target=second)
+        b.start()                                       # passed the early check; waits for the lock
+        release.set()
+        a.join(5)
+        b.join(5)
+        self.assertEqual(kept, ["one"])
+        self.assertCountEqual(outcomes, ["first sent", "second refused"])
+
     def test_a_turn_carries_how_she_addresses_the_person(self):
         with self.host.chat_turn({"id": 2, "display_name": "  Ann "}) as turn:
             self.assertEqual((turn.person_key, turn.display_name), ("user:2", "Ann"))
+
+
+class TestHeartLoop(HostCase):
+    def test_an_exception_from_a_pass_does_not_end_the_heart(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0)
+        passes = []
+
+        def tick():
+            passes.append(1)
+            if len(passes) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            if len(passes) == 3:
+                self.host._stop.set()                    # a stop request still ends it
+            return Step(WAIT)
+
+        with patch.object(self.host, "tick", side_effect=tick):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR") as logs:
+                self.host._heart_loop()
+        self.assertEqual(len(passes), 3)
+        self.assertIn("Traceback", "\n".join(logs.output))
+
+    def test_a_lost_lease_still_ends_the_heart(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0)
+        passes = []
+
+        def tick():
+            passes.append(1)
+            self.host._lost_lease()
+            raise RuntimeError("after the lease was lost")
+
+        with patch.object(self.host, "tick", side_effect=tick):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR"):
+                self.host._heart_loop()
+        self.assertEqual(len(passes), 1)
+        self.assertFalse(self.host.hosting)
 
 
 class TestRealStakes(HostCase):
@@ -905,6 +985,51 @@ class TestRealStakes(HostCase):
         host.person.maslow_needs.sleep_empty_hours = 5.0
         self.assertEqual(host.tick(), Step(BEAT))
         self.assertEqual(host.situation.phase, AWAKE)
+
+    def test_disabled_sleep_runs_a_requested_step_even_collapsed(self):
+        host = self.host
+        host.config = RhythmConfig(sleep_enabled=False)
+        host.tick()
+        calls = len(self.calls)
+        host.person.maslow_needs.needs["sleep"].satisfaction = 0.0
+        host.person.maslow_needs.sleep_empty_hours = 5.0
+        self.advance(minutes=1)
+        self.assertEqual(host.request_step(), "requested")
+        self.assertEqual(host.tick(), Step(BEAT, "requested"))
+        self.assertEqual(len(self.calls), calls + 1)
+        self.assertFalse(host.status().step_requested)
+
+    def test_with_sleep_a_collapse_still_overrides_a_requested_step(self):
+        host = self.host
+        host.tick()
+        calls = len(self.calls)
+        needs = host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.advance(minutes=1)
+        self.assertEqual(host.request_step(), "requested")
+        self.assertEqual(host.tick(), Step(FALL_ASLEEP, "collapsed"))
+        self.assertEqual(len(self.calls), calls)
+
+    def test_step_once_on_a_collapsed_body_falls_asleep_instead_of_acting(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.assertEqual(self.host.step_once(), "asleep")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.host.situation.phase, ASLEEP)
+        event = self.store.get_events()[-1]
+        self.assertEqual((event["kind"], event["detail"]["reason"]), ("sleep", "collapsed"))
+        self.assertEqual(self.host.step_once(), "asleep")       # repeated steps do not wake her to act
+        self.assertEqual(self.calls, [])
+
+    def test_step_once_on_a_collapsed_body_acts_when_sleep_is_disabled(self):
+        self.host.config = RhythmConfig(sleep_enabled=False)
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.assertEqual(self.host.step_once(), "done")
+        self.assertEqual(len(self.calls), 1)
 
     def test_consequences_reach_her_timeline_when_they_begin_and_end(self):
         needs = self.host.person.maslow_needs

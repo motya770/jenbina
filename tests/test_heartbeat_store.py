@@ -191,6 +191,17 @@ class TestStateAndEvents(StoreTestCase):
         self.assertEqual(self.store.get_events(2), rows[-2:])
         self.assertEqual(self.store.get_events(0), [])
 
+    def test_events_between_are_read_by_time_oldest_first(self):
+        ids = [self.store.store_event("wake", f"E{i}", {"i": i}, T0 + timedelta(minutes=i)) for i in range(6)]
+        self.store.store_event("wake", "Later", None, T0 + timedelta(hours=1))
+        rows = self.store.get_events_between(T0 + timedelta(minutes=1), T0 + timedelta(minutes=4))
+        self.assertEqual([r["id"] for r in rows], ids[2:5])           # after, then up to and including
+        self.assertEqual(rows[0]["detail"], {"i": 2})
+        self.assertEqual([r["title"] for r in self.store.get_events_between(None, T0 + timedelta(minutes=1))],
+                         ["E0", "E1"])
+        self.assertEqual([r["title"] for r in self.store.get_events_between(None, T0 + timedelta(hours=2), limit=2)],
+                         ["E0", "E1"])                                 # the oldest, however many are newer
+
     def test_event_without_timestamp_uses_host_clock(self):
         before = datetime.now()
         event_id = self.store.store_event("sleep", "Fell asleep")

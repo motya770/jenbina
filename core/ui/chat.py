@@ -1,4 +1,6 @@
 """Chat UI components for Jenbina app"""
+import logging
+
 import streamlit as st
 from datetime import datetime
 from core.interaction.chat_handler import (
@@ -11,7 +13,8 @@ from core.interaction.chat_handler import (
 )
 from core.emotions.emotion_analysis_chain import analyze_emotion_impact
 from core.interaction.guardrails import BLOCKED_MESSAGE_TYPE, check_injection
-from core.interaction.usage_limits import message_refusal
+from core.interaction import usage_limits
+from core.interaction.usage_limits import COUNT_UNAVAILABLE_NOTICE, message_refusal
 from core.auth.user_db import UserDatabase
 from core.heartbeat.host import ChatTurn
 from core.timeline import record_mood
@@ -22,6 +25,8 @@ from core.ui.pixel_theme import stage_pill_html
 CHAT_NOTICE_KEY = "chat_notice"
 # What counts towards the daily message limit: every message the user sent.
 COUNTED_MESSAGE_TYPES = ("user_message", BLOCKED_MESSAGE_TYPE)
+
+logger = logging.getLogger("jenbina.chat")
 
 
 def check_return_greeting(person, llm, person_key: str, now: datetime | None = None,
@@ -93,20 +98,33 @@ def _get_user_db_and_id():
 def chat_refusal(user_input: str) -> str | None:
     """A friendly notice when this message must not reach her, else ``None``.
 
-    Checked before the mind lock and before any LLM call: a message that is
-    too long, or one past the account's daily limit (the admin is exempt).
+    A message that is too long, or one past the account's daily limit (the
+    admin is exempt). Checked once before the mind lock, for a quick answer,
+    and again inside ``host.chat_turn`` (as its ``admit``) before the message
+    is kept or any LLM is called, so two pages sending at once cannot both
+    pass the limit. When the limit is on and today's count cannot be read,
+    the message is refused for now: the check fails closed. The length check
+    needs no database.
     """
     if not user_input:
         return None
+    limits = usage_limits.get_limits()
+    too_long = message_refusal(user_input, 0, exempt=True, limits=limits)
+    if too_long:
+        return too_long
     admin = is_admin()
+    if admin or not limits.max_messages_per_day:
+        return None
     sent_today = 0
     user_db, user_id = _get_user_db_and_id()
-    if user_db and user_id and not admin:
+    if user_db and user_id:
         try:
             sent_today = user_db.count_recent_messages(user_id, COUNTED_MESSAGE_TYPES)
-        except Exception as e:
-            print(f"Counting today's messages failed: {type(e).__name__}")
-    return message_refusal(user_input, sent_today, exempt=admin)
+        except Exception as e:  # noqa: BLE001 - any failure means the limit cannot be checked
+            logger.warning("Counting today's messages failed (%s); the message is refused for now.",
+                           type(e).__name__)
+            return COUNT_UNAVAILABLE_NOTICE
+    return message_refusal(user_input, sent_today, exempt=False, limits=limits)
 
 
 def ensure_greeting(host, user: dict, llm) -> None:

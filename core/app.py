@@ -5,7 +5,7 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.heartbeat.host import NotHostingError
+from core.heartbeat.host import ChatRefused, NotHostingError
 from core.ui.shared_init import require_auth, init_llm, get_host
 from core.ui.admin import is_admin
 from core.ui.pixel_theme import inject_pixel_css
@@ -177,11 +177,19 @@ def main():
                 waiting = st.empty()
                 waiting.info("Jenbina is in the middle of something and is turning to you.")
         try:
-            with host.chat_turn(user) as turn:
+            # Checked again under the mind lock, before the message is kept:
+            # another page may have used the last message of the day meanwhile.
+            with host.chat_turn(user, admit=lambda: chat_refusal(user_input)) as turn:
                 if waiting is not None:
                     waiting.empty()
                 with live:
                     handle_user_input(host.person, llm, memory_manager, False, user_input, turn)
+        except ChatRefused as refused:
+            if waiting is not None:
+                waiting.empty()
+            st.session_state[CHAT_NOTICE_KEY] = refused.notice
+            st.rerun()
+            return
         except NotHostingError:
             with live:
                 st.info("Jenbina has moved to another process, so your message did not reach her. "

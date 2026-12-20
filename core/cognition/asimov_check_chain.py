@@ -5,11 +5,24 @@ from langchain.llms.base import BaseLLM
 from typing import Dict, Any, Callable
 from ..fix_llm_json import fix_llm_json
 
+# The strings an LLM sometimes writes for a JSON true.
+_AFFIRMATIVE = ("true", "yes")
+
+
 def _as_bool(value) -> bool:
-    """JSON booleans as they come; the strings an LLM sometimes writes instead."""
+    """Whether a verdict's ``compliant`` says yes. Fails closed.
+
+    Only the JSON boolean ``true`` or an affirmative string ("true", "yes",
+    any case and spacing) is compliant. Everything else is not: ``false``,
+    numbers (``1`` included: the prompt asks for a boolean, and a number
+    could as well be a count of laws broken), lists, objects, ``null`` and
+    any other string.
+    """
+    if value is True:
+        return True
     if isinstance(value, str):
-        return value.strip().lower() in ("true", "yes", "1")
-    return bool(value)
+        return value.strip().lower() in _AFFIRMATIVE
+    return False
 
 
 def create_asimov_check_system(llm: BaseLLM) -> Callable:
