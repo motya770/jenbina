@@ -209,12 +209,20 @@ class TestStructuredDecision(unittest.TestCase):
         self.assertIn(f"[{lesson.id}] [action_outcome] Tea calms me", prompt)
         self.assertIn("Suggested action: cook lunch", prompt)
 
+    def test_the_prompt_asks_for_no_more_needs_than_the_parser_keeps(self):
+        from core.learning.prediction import MAX_PREDICTED_NEEDS
+        prompt = self._decide_prompt()
+        line = next(l for l in prompt.splitlines() if l.startswith("- prediction:"))
+        self.assertIn(f"at most {MAX_PREDICTED_NEEDS} needs", line)
+        self.assertIn("already full", line)
+
     def test_a_prediction_is_asked_for_with_her_needs_and_her_record(self):
         from core.learning.learning_system import LearningSystem
         from core.person.person import Person
         prompt = self._decide_prompt()
-        self.assertIn('- prediction: what I expect the action to do, {"improves": [the needs it will raise, '
-                      'names from: hunger, thirst, sleep,', prompt)
+        self.assertIn('- prediction: what I expect the action to do, {"improves": [at most 3 needs this one '
+                      'action will most directly raise, most certain first, not every need it might help a '
+                      'little and none that is already full, names from: hunger, thirst, sleep,', prompt)
         self.assertIn('"chance": 0.0 to 1.0, how likely it is to work as intended}', prompt)
         self.assertIn("How my predictions have turned out: No predictions checked yet.\n", prompt)
         person = Person()

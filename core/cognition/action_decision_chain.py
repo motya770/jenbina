@@ -7,7 +7,7 @@ from ..fix_llm_json import fix_llm_json
 from ..environment.world_state import WorldState
 from ..environment.location_system import known_location_names
 from ..needs.maslow_decision_chain import format_action_categories
-from ..learning.prediction import NO_CALIBRATION
+from ..learning.prediction import MAX_PREDICTED_NEEDS, NO_CALIBRATION
 from ..planning.planning_system import urgent_needs
 
 
@@ -157,8 +157,9 @@ Respond in JSON with:
 - goal_ids: ids of the active goals this action moves forward ([] if none)
 - lesson_ids: ids of the lessons I am applying ([] if none)
 - confidence: 0.0 to 1.0, how sure I am that this is the right choice
-- prediction: what I expect the action to do, {{"improves": [the needs it will raise, names from: {need_names}], "chance": 0.0 to 1.0, how likely it is to work as intended}}
+- prediction: what I expect the action to do, {{"improves": [at most {max_predicted_needs} needs this one action will most directly raise, most certain first, not every need it might help a little and none that is already full, names from: {need_names}], "chance": 0.0 to 1.0, how likely it is to work as intended}}
 """,
+    partial_variables={"max_predicted_needs": str(MAX_PREDICTED_NEEDS)},
 )
 
 

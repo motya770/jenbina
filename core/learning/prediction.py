@@ -47,6 +47,9 @@ HELD_MISSED_AT_MOST = 0.5
 NOTABLE_SURPRISE = 0.5
 # A surprise at least this large brings the next lesson extraction forward.
 STRONG_SURPRISE = 0.75
+# At most this many predicted needs are kept: one action is credited to one
+# category, which raises a few needs, so a longer list would mostly miss.
+MAX_PREDICTED_NEEDS = 3
 
 
 def _need_name(value) -> Optional[str]:
@@ -84,8 +87,10 @@ def parse_prediction(value, need_names: Iterable[str]) -> Optional[Prediction]:
 
     ``improves`` must be a list of need names; names that are not her needs
     are dropped, and a non-empty list with no real need left is unusable. An
-    empty list is an answer: she expects nothing to improve. ``chance`` must
-    be a number from 0 to 1.
+    empty list is an answer: she expects nothing to improve. Only the first
+    ``MAX_PREDICTED_NEEDS`` distinct real needs are kept, in her order; a
+    longer list is cut there, not rejected. ``chance`` must be a number from
+    0 to 1.
     """
     if not isinstance(value, Mapping):
         return None
@@ -99,6 +104,8 @@ def parse_prediction(value, need_names: Iterable[str]) -> Optional[Prediction]:
         name = _need_name(item)
         if name in known and name not in names:
             names.append(name)
+            if len(names) == MAX_PREDICTED_NEEDS:
+                break
     if improves and not names:
         return None
     return Prediction(tuple(names), chance)
