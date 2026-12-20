@@ -345,13 +345,15 @@ class GoalSystem:
         # This method can be called directly with _last_experiences set.
         experiences = getattr(self, "_last_experiences", [])
 
-        # An experience is related when its decision named this goal, or,
-        # for one without usable ids, when its text matches the goal's actions.
+        # As in update_progress: an experience whose decision named usable
+        # goal ids is related only when they name this goal (an empty list
+        # names none); only one without usable ids is judged by its text.
         related = []
         for e in experiences:
-            ids = getattr(e, "goal_ids", None)
-            if isinstance(ids, (list, tuple)) and goal.id in ids:
-                related.append(e)
+            named = self._named(getattr(e, "goal_ids", None))
+            if named is not None:
+                if goal.id in named:
+                    related.append(e)
             elif self._text_relevant(goal, e.action_taken.lower()):
                 related.append(e)
         related = related[-5:]
