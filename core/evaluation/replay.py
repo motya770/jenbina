@@ -46,6 +46,7 @@ from core.person.person import Person
 from core.simulation_runner import BeatFailed, run_single_iteration_headless
 from core.timeline import EventLog
 
+from .call_counter import attach
 from .scripted_llm import ScriptedLLM, UnknownPromptError
 from .world import world_state_factory
 
@@ -77,7 +78,8 @@ class BeatRecord:
     location: str = "Jenbina's House"
     satisfaction: float = 0.0
     needs: dict[str, float] = field(default_factory=dict)
-    llm_calls: dict[str, int] = field(default_factory=dict)
+    # LLM calls of the step by prompt kind; ``None`` when they cannot be counted.
+    llm_calls: Optional[dict[str, int]] = field(default_factory=dict)
     # Timeline events of the step: {"kind": ..., "event": ...} (event for goals and plans).
     events: list[dict] = field(default_factory=list)
     goals: dict[str, int] = field(default_factory=dict)
@@ -85,11 +87,12 @@ class BeatRecord:
     active_lessons: int = 0
     # Her memory: episodes recalled before deciding (beats), episodes her life
     # events amount to so far, the day she looked back on in this step (ISO
-    # date, "" for none) and the LLM calls that took (not counted in llm_calls).
+    # date, "" for none) and the LLM calls that took (not counted in llm_calls;
+    # ``None`` when calls cannot be counted).
     recalled: int = 0
     episodes_available: int = 0
     day_summary: str = ""
-    look_back_calls: int = 0
+    look_back_calls: Optional[int] = 0
     # Why the look back of this step wrote no summary for a day that had one
     # pending ("" when it did, or had nothing to summarise): the exception the
     # LLM call raised, or that its answer was unusable. The host logs it and
@@ -208,10 +211,14 @@ def replay(
     """Walk ``beats`` steps of ``minutes_per_beat`` simulated minutes.
 
     ``llm`` defaults to ``ScriptedLLM(seed)``; any object with ``invoke``
-    works (``run_eval.py --live`` passes the real one). With ``sleep=False``
-    she never sleeps and every step is a beat until the daily cap.
+    works (``run_eval.py --live`` passes the real one). Its calls are counted
+    by its own ``call_counts`` or, for a LangChain model, by a callback
+    handler (``call_counter.attach``); an object that allows neither leaves
+    the counts ``None``. With ``sleep=False`` she never sleeps and every step
+    is a beat until the daily cap.
     """
     llm = llm if llm is not None else ScriptedLLM(seed)
+    counting = attach(llm)
     clock = SimClock(start)
     interval = timedelta(minutes=minutes_per_beat)
     config = RhythmConfig(beat_interval=interval, sleep_enabled=sleep)
@@ -235,7 +242,7 @@ def replay(
             boundary_tried = None
             for step in range(beats):
                 now = clock()
-                calls_before = _call_counts(llm)
+                calls_before = counting.call_counts()
                 events_before = len(event_log.recent(10 ** 9))
                 record = BeatRecord(step=step, at=now.isoformat(), kind="wait")
                 look_back_asked = None
@@ -270,13 +277,13 @@ def replay(
                 record.location = situation.location
                 record.needs = {name: round(value, 3) for name, value in person.get_needs_snapshot().items()}
                 record.satisfaction = round(person.maslow_needs.get_overall_satisfaction(), 3)
-                calls_after = _call_counts(llm)
-                record.llm_calls = {k: calls_after[k] - calls_before.get(k, 0)
-                                    for k in calls_after if calls_after[k] - calls_before.get(k, 0)}
+                calls_after = counting.call_counts()
+                record.llm_calls = _difference(calls_before, calls_after)
                 if look_back_asked is not None:
                     # After the step, as the host does once the mind lock is let go.
                     _look_back(person, llm, memory, event_log, look_back_asked, now, record)
-                    record.look_back_calls = sum(_call_counts(llm).values()) - sum(calls_after.values())
+                    looked = _difference(calls_after, counting.call_counts())
+                    record.look_back_calls = None if looked is None else sum(looked.values())
                 new_events = event_log.recent(10 ** 9)[events_before:]
                 episodes += sum(1 for e in new_events if episode_from_event(e) is not None)
                 record.episodes_available = episodes
@@ -286,12 +293,15 @@ def replay(
                 clock.advance(interval)
     finally:
         random.setstate(saved_random)
+        counting.detach()
     return Replay(seed, minutes_per_beat, start.isoformat(), records, person, recall_seconds, memory)
 
 
-def _call_counts(llm) -> dict[str, int]:
-    counts = getattr(llm, "call_counts", None)
-    return counts() if callable(counts) else {}
+def _difference(before: Optional[dict], after: Optional[dict]) -> Optional[dict[str, int]]:
+    """The calls made between two counts, by kind; ``None`` if either is unknown."""
+    if before is None or after is None:
+        return None
+    return {k: after[k] - before.get(k, 0) for k in after if after[k] - before.get(k, 0)}
 
 
 def _beat(person, llm, meta, situation: Situation, config: RhythmConfig, event_log, debug,

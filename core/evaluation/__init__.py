@@ -15,7 +15,8 @@ from .crediting import (
     CreditingScore, Miss, current_resolvers, decision_resolvers, format_score, score, score_current,
     score_decisions,
 )
-from .metrics import ReplayMetrics, average, compute_metrics, format_table
+from .call_counter import CallCounter
+from .metrics import ReplayMetrics, average, compute_metrics, format_table, unavailable_notes
 from .replay import DEFAULT_START, BeatRecord, Replay, replay
 from .scripted_llm import PROMPT_KINDS, ScriptedLLM, UnknownPromptError
 
@@ -23,7 +24,7 @@ __all__ = [
     "ACTION_CASES", "LabelledAction",
     "CreditingScore", "Miss", "current_resolvers", "decision_resolvers", "format_score", "score",
     "score_current", "score_decisions",
-    "ReplayMetrics", "average", "compute_metrics", "format_table",
+    "CallCounter", "ReplayMetrics", "average", "compute_metrics", "format_table", "unavailable_notes",
     "DEFAULT_START", "BeatRecord", "Replay", "replay",
     "PROMPT_KINDS", "ScriptedLLM", "UnknownPromptError",
 ]

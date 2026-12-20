@@ -11,12 +11,17 @@ from unittest.mock import MagicMock
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
+from typing import Any
+
 from langchain.schema import HumanMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 
 from core.environment.location_system import PaloAltoLocationSystem
 from core.evaluation import (
     ACTION_CASES, BeatRecord, ScriptedLLM, UnknownPromptError, average, compute_metrics,
-    format_score, format_table, replay, score, score_current, score_decisions,
+    format_score, format_table, replay, score, score_current, score_decisions, unavailable_notes,
 )
 from core.evaluation.action_cases import ACTION_KEYS, LabelledAction
 from core.evaluation.metrics import longest_run
@@ -468,6 +473,94 @@ class TestReplay(unittest.TestCase):
         self.assertIn("steps", format_table(metrics))
 
 
+class StandInChatModel(BaseChatModel):
+    """A LangChain chat model that answers like the scripted LLM but, like a
+    live model, keeps no counts and knows no labels. No API is called."""
+    script: Any = None
+
+    @property
+    def _llm_type(self) -> str:
+        return "stand-in"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        try:
+            content = self.script.invoke(list(messages)).content
+        except UnknownPromptError:
+            content = "{}"
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=content))])
+
+
+class TestLiveCounting(unittest.TestCase):
+    def test_a_model_without_counts_is_counted_through_its_callbacks(self):
+        script = ScriptedLLM(seed=0)
+        model = StandInChatModel(script=script)
+        result = replay(6, seed=0, llm=model)
+        self.assertIsNone(model.callbacks)                       # the counter is taken off again
+        records = result.records
+        self.assertTrue(all(r.kind == "beat" for r in records))
+        self.assertEqual(sum(sum(r.llm_calls.values()) for r in records), sum(script.call_counts().values()))
+        self.assertEqual(records[0].llm_calls["world"], 1)
+        metrics = compute_metrics(records).to_dict()
+        self.assertGreater(metrics["robustness"]["llm_calls_per_beat_mean"], 5)
+        self.assertEqual(metrics["robustness"]["llm_calls_per_beat_by_kind"]["decide"], 1.0)
+        # Without labels agreement cannot be known; the rest is still measured.
+        self.assertFalse(any(r.labelled for r in records))
+        self.assertIsNone(metrics["actions"]["crediting_agreement"])
+        self.assertGreater(metrics["actions"]["credited_share"], 0)
+        notes = unavailable_notes(metrics)
+        self.assertTrue(any(n.startswith("actions.crediting_agreement: n/a, needs each action's label")
+                            for n in notes))
+        self.assertRegex(format_table(metrics), r"actions.crediting_agreement +n/a")
+
+    def test_an_unknown_prompt_counts_as_other(self):
+        from core.evaluation.call_counter import attach
+        model = StandInChatModel(script=ScriptedLLM(seed=0))
+        counting = attach(model)
+        model.invoke("Fix this invalid JSON and return ONLY valid JSON without any additional text:\n\n{")
+        model.invoke("You are analyzing how a situation affects someone's emotions.")
+        self.assertEqual(counting.call_counts(), {"other": 1, "emotion": 1})
+        counting.detach()
+        self.assertIsNone(model.callbacks)
+
+    def test_calls_that_cannot_be_counted_are_unavailable_not_zero(self):
+        class Opaque:
+            """No call_counts and no callbacks: nothing to count with."""
+            def __init__(self):
+                self._script = ScriptedLLM(seed=0)
+
+            def invoke(self, value, *args, **kwargs):
+                return self._script.invoke(value, *args, **kwargs)
+
+        records = replay(3, seed=0, llm=Opaque()).records
+        self.assertTrue(all(r.llm_calls is None for r in records))
+        metrics = compute_metrics(records).to_dict()
+        robustness = metrics["robustness"]
+        self.assertEqual((robustness["llm_calls_per_beat_mean"], robustness["llm_calls_per_beat_max"],
+                          robustness["llm_calls_per_beat_by_kind"]), (None, None, None))
+        self.assertIn("robustness.llm_calls_per_beat_mean: n/a, the model's calls could not be counted",
+                      unavailable_notes(metrics))
+        self.assertIsNone(average([metrics, metrics])["robustness"]["llm_calls_per_beat_mean"])
+
+    def test_run_eval_live_prints_counted_calls_and_says_what_it_cannot_know(self):
+        import contextlib
+        import io
+        import run_eval
+        from unittest.mock import patch
+        out = io.StringIO()
+        with patch.object(run_eval, "live_llm", lambda: StandInChatModel(script=ScriptedLLM(seed=0))), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(run_eval.main(["--live", "--beats", "3"]), 0)
+        text = out.getvalue()
+        self.assertIn("(live LLM)", text)
+        mean_calls = float(next(line.split()[-1] for line in text.splitlines()
+                                if line.startswith("robustness.llm_calls_per_beat_mean")))
+        self.assertGreater(mean_calls, 5)
+        self.assertRegex(text, r"actions.crediting_agreement +n/a")
+        self.assertIn("actions.crediting_agreement: n/a, needs each action's label", text)
+        self.assertRegex(text, r"plans.completion_rate +n/a")       # no plan ended in 3 beats
+        self.assertNotRegex(text, r"llm_calls_per_beat_mean +0")
+
+
 def record(step, kind="beat", action=None, matched=None, **extra):
     return BeatRecord(step=step, at=f"T{step}", kind=kind, chosen_action=action, matched_action=matched, **extra)
 
@@ -590,7 +683,7 @@ class TestMetricFunctions(unittest.TestCase):
             "lessons_contradicted": 1, "early_extractions": 1,
         })
         empty = compute_metrics([]).predictions
-        self.assertEqual((empty["predicted_share"], empty["hit_rate"], empty["calibration_gap"]), (0.0, None, None))
+        self.assertEqual((empty["predicted_share"], empty["hit_rate"], empty["calibration_gap"]), (None, None, None))
 
     def test_empty_records_and_helpers(self):
         metrics = compute_metrics([]).to_dict()
