@@ -11,6 +11,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.memory.conversation_memory import STATUS_PERSISTENT, ChromaMemoryManager
 
+# Chroma refuses very large delete batches: the manager's own batch size.
+DELETE_BATCH = ChromaMemoryManager._DELETE_BATCH
+
 
 class MemoryStoreUnavailable(RuntimeError):
     """The persistent conversation store could not be opened; nothing was cleared."""
@@ -41,10 +44,11 @@ def clear_memory(memory_manager=None):
         print("No memory collection found; nothing to clear.")
         return 0
 
-    # ChromaDB refuses delete(where={}), so delete by id instead.
-    ids = collection.get(include=[])["ids"]
-    if ids:
-        collection.delete(ids=ids)
+    # ChromaDB refuses delete(where={}) and very large batches, so delete by
+    # id in batches of the manager's size.
+    ids = list(collection.get(include=[])["ids"] or [])
+    for start in range(0, len(ids), DELETE_BATCH):
+        collection.delete(ids=ids[start:start + DELETE_BATCH])
 
     print(f"Memory cleared: {len(ids)} documents deleted.")
     return len(ids)

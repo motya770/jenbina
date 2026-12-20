@@ -20,6 +20,19 @@ class TestClearMemory(unittest.TestCase):
         manager.collection.get.assert_called_once_with(include=[])
         manager.collection.delete.assert_called_once_with(ids=["a", "b", "c"])
 
+    def test_a_large_collection_is_deleted_in_batches(self):
+        from core.memory.conversation_memory import ChromaMemoryManager
+        batch = ChromaMemoryManager._DELETE_BATCH
+        ids = [f"id-{n}" for n in range(2 * batch + 5)]
+        manager = MagicMock()
+        manager.collection.get.return_value = {"ids": ids}
+
+        self.assertEqual(clear_memory.clear_memory(manager), len(ids))
+
+        calls = [call.kwargs["ids"] for call in manager.collection.delete.call_args_list]
+        self.assertEqual([len(c) for c in calls], [batch, batch, 5])
+        self.assertEqual([i for c in calls for i in c], ids)
+
     def test_empty_collection_deletes_nothing(self):
         manager = MagicMock()
         manager.collection.get.return_value = {"ids": []}
