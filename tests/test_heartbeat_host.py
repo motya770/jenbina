@@ -941,6 +941,51 @@ class TestRealStakes(HostCase):
         self.assertEqual(host.tick(), Step(BEAT))
         self.assertEqual(host.situation.phase, AWAKE)
 
+    def test_disabled_sleep_runs_a_requested_step_even_collapsed(self):
+        host = self.host
+        host.config = RhythmConfig(sleep_enabled=False)
+        host.tick()
+        calls = len(self.calls)
+        host.person.maslow_needs.needs["sleep"].satisfaction = 0.0
+        host.person.maslow_needs.sleep_empty_hours = 5.0
+        self.advance(minutes=1)
+        self.assertEqual(host.request_step(), "requested")
+        self.assertEqual(host.tick(), Step(BEAT, "requested"))
+        self.assertEqual(len(self.calls), calls + 1)
+        self.assertFalse(host.status().step_requested)
+
+    def test_with_sleep_a_collapse_still_overrides_a_requested_step(self):
+        host = self.host
+        host.tick()
+        calls = len(self.calls)
+        needs = host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.advance(minutes=1)
+        self.assertEqual(host.request_step(), "requested")
+        self.assertEqual(host.tick(), Step(FALL_ASLEEP, "collapsed"))
+        self.assertEqual(len(self.calls), calls)
+
+    def test_step_once_on_a_collapsed_body_falls_asleep_instead_of_acting(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.assertEqual(self.host.step_once(), "asleep")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.host.situation.phase, ASLEEP)
+        event = self.store.get_events()[-1]
+        self.assertEqual((event["kind"], event["detail"]["reason"]), ("sleep", "collapsed"))
+        self.assertEqual(self.host.step_once(), "asleep")       # repeated steps do not wake her to act
+        self.assertEqual(self.calls, [])
+
+    def test_step_once_on_a_collapsed_body_acts_when_sleep_is_disabled(self):
+        self.host.config = RhythmConfig(sleep_enabled=False)
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.assertEqual(self.host.step_once(), "done")
+        self.assertEqual(len(self.calls), 1)
+
     def test_consequences_reach_her_timeline_when_they_begin_and_end(self):
         needs = self.host.person.maslow_needs
         needs.needs["hunger"].satisfaction = 0.0

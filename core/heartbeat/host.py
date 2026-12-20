@@ -416,7 +416,10 @@ class JenbinaHost:
                     if not self.config.sleep_enabled:
                         self._ask_look_back_at_day_boundary(now)
                     collapsed = self.person.maslow_needs.collapsed
-                    if not collapsed and self._take_step_request(now):
+                    # A collapse overrides a requested moment only when she can
+                    # sleep; kept awake, decide() never acts on it either.
+                    must_sleep = collapsed and self.config.sleep_enabled
+                    if not must_sleep and self._take_step_request(now):
                         self._beat(now)
                         return Step(BEAT, "requested")
                     step = decide(self.situation, now, self.config, collapsed=collapsed)
@@ -756,6 +759,9 @@ class JenbinaHost:
                 and beats_today(self.situation, now) < self.config.max_beats_per_day)
 
     def step_once(self) -> str:
+        """Take one moment now. Returns "done", "failed", "asleep" (she was
+        asleep, or her collapsed body fell asleep instead), "daily_cap",
+        "busy" or "not_hosting"."""
         try:
             return self._step_once()
         finally:
@@ -773,9 +779,14 @@ class JenbinaHost:
             if self.situation.phase == ASLEEP:
                 return "asleep"
             now = self.clock()
+            self._check_lost_time(now)
+            if self.config.sleep_enabled and self.person.maslow_needs.collapsed:
+                # The same rule as the scheduled path: a collapsed body falls
+                # asleep instead of acting, however the moment was asked for.
+                self._fall_asleep(now, "collapsed")
+                return "asleep"
             if beats_today(self.situation, now) >= self.config.max_beats_per_day:
                 return "daily_cap"
-            self._check_lost_time(now)
             return "done" if self._beat(now) else "failed"
 
     def person_key(self, user: dict) -> str:
