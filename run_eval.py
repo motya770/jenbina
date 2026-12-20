@@ -16,7 +16,9 @@ Usage:
 
 ``--live`` uses the LLMs from core/connect.py when OPENAI_API_KEY is set. A
 beat makes about ten LLM calls, so a day of 96 steps is several hundred
-paid calls.
+paid calls. They are counted through the model's callbacks; what a live run
+cannot know (crediting agreement needs labelled actions) is shown as n/a
+with the reason under the table.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.evaluation import (
     average, compute_metrics, format_score, format_table, replay, score_current, score_decisions,
+    unavailable_notes,
 )
 
 
@@ -63,8 +66,10 @@ def main(argv: list[str] | None = None) -> int:
     decisions = score_decisions()
     print("\nFrom the decision (resolve_consequences; falls back to the sentence):")
     for name, (key_score, place_score) in decisions.items():
+        raised = key_score.errors + place_score.errors
         print(f"  {name:<16} key {key_score.correct}/{key_score.total} = {key_score.accuracy:.1%}   "
-              f"destination {place_score.correct}/{place_score.total} = {place_score.accuracy:.1%}")
+              f"destination {place_score.correct}/{place_score.total} = {place_score.accuracy:.1%}"
+              f"{f'   ({raised} raised)' if raised else ''}")
 
     seeds = args.seeds or [args.seed]
     runs = []
@@ -80,6 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nPart B: replay of {args.beats} steps of {args.minutes} min, {label}"
           f"{' (live LLM)' if args.live else ''}")
     print(format_table(summary))
+    for note in unavailable_notes(summary):
+        print(f"  {note}")
+    if args.live:
+        print("  LLM calls are counted per model invocation by prompt kind ('other' when no known marker"
+              " matches); a retry inside the API client is not seen.")
     if recall_seconds:
         # Wall-clock time, so kept out of the metrics a seed must reproduce.
         print(f"recall time per beat: mean {1000 * sum(recall_seconds) / len(recall_seconds):.1f} ms, "

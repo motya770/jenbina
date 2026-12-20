@@ -196,20 +196,27 @@ mind can be compared before and after. Part A scores how chosen actions are
 credited on the labelled sentences in `core/evaluation/action_cases.py`: the
 text heuristics (`match_action_key` and `_detect_location_from_action`)
 alone, then the beat's resolver on decisions with the labelled fields (must
-be 100%), without them and with invalid ones (both must equal the
-heuristics). The scripted decide reply knows each action's label, so Part B
+be 100%), without them and with invalid ones (both must give the
+heuristics' answer on every case). A resolver that raises misses the case,
+whatever its label, and is counted in `errors`. The scripted decide reply knows each action's label, so Part B
 crediting through the fields is an upper bound; it spoils one field in ten
 (`structure_error_rate`) to keep the fallback exercised. Part B replays steps
 of simulated time through the host's rhythm with `ScriptedLLM`, a seeded
 double that recognises each prompt by a marker, and prints metrics: action
-variety and crediting, needs, goals, plans, lessons, held-back and failed
-beats, LLM calls per beat, places visited, plans (steps followed, deferred
+variety and crediting (agreement counts actions labelled to earn nothing
+too), needs, goals, plans, lessons, held-back and failed
+beats, LLM calls per beat, places visited, day summaries (failed look
+backs are counted with their reason), plans (steps followed, deferred
 by reason, completed, plans finished, completion rate) and predictions
 (share with a usable prediction, hit rate, mean surprise, calibration gap,
 lessons judged by predictions, extractions a surprise brought forward). The
 scripted prediction is right except at `prediction_error_rate` (0.15) and
 spoilt at `prediction_garble_rate` (0.1). No API key is needed; a new
 chain prompt without a marker in `scripted_llm.PROMPT_KINDS` fails loudly.
+With `--live` the model's calls are counted through its LangChain callbacks
+(`core/evaluation/call_counter.py`, by marker, else `other`); a count that
+cannot be known, crediting agreement (no labels) and a rate with nothing to
+count print as `n/a` with the reason under the table, never 0.
 
 ```bash
 # 96 steps of 15 minutes (one day), seed 0
