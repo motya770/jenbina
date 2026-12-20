@@ -15,7 +15,7 @@ sys.path.append(os.path.dirname(__file__))
 from core.cognition.curiosity_system import CuriositySystem
 from core.learning.learning_system import Experience, LearningSystem, Lesson
 from core.learning.prediction import (
-    CALIBRATION_WINDOW, IMPROVED_EPSILON, NO_CALIBRATION, NOTABLE_SURPRISE, STRONG_SURPRISE, Calibration,
+    CALIBRATION_WINDOW, IMPROVED_EPSILON, MAX_PREDICTED_NEEDS, NO_CALIBRATION, NOTABLE_SURPRISE, STRONG_SURPRISE, Calibration,
     Outcome, Prediction, compare, full_needs, improved_needs, parse_prediction,
 )
 from core.memory.autobiography import episode_from_event
@@ -53,6 +53,28 @@ class TestParsePrediction(unittest.TestCase):
     def test_unknown_needs_are_dropped(self):
         p = parse_prediction({"improves": ["hunger", "happiness"], "chance": 0.5}, NEEDS)
         self.assertEqual(p.improves, ("hunger",))
+
+    def test_a_long_list_is_cut_to_the_first_three_in_her_order(self):
+        self.assertEqual(MAX_PREDICTED_NEEDS, 3)
+        p = parse_prediction({"improves": ["thirst", "hunger", "achievement", "belonging",
+                                           "social_connection", "confidence"], "chance": 0.7}, NEEDS)
+        self.assertEqual(p, Prediction(("thirst", "hunger", "achievement"), 0.7))
+
+    def test_duplicates_and_unknown_names_do_not_count_toward_the_cap(self):
+        p = parse_prediction({"improves": ["hunger", "happiness", "Hunger", "energy", "thirst",
+                                           "hunger", "sleep", "safety"], "chance": 0.6}, NEEDS)
+        self.assertEqual(p.improves, ("hunger", "thirst", "sleep"))
+
+    def test_exactly_three_are_kept_unchanged(self):
+        p = parse_prediction({"improves": ["sleep", "hunger", "thirst"], "chance": 0.9}, NEEDS)
+        self.assertEqual(p.improves, ("sleep", "hunger", "thirst"))
+
+    def test_a_cut_list_is_scored_only_on_what_was_kept(self):
+        p = parse_prediction({"improves": ["hunger", "thirst", "health", "belonging",
+                                           "social_connection", "confidence"], "chance": 0.8}, NEEDS)
+        result = compare(p, Outcome(True, True, ("hunger", "thirst")))
+        self.assertEqual(result.missed, ("health",))
+        self.assertTrue(result.held)
 
     def test_an_empty_list_is_an_answer_but_only_unknown_names_is_not(self):
         self.assertEqual(parse_prediction({"improves": [], "chance": 0.3}, NEEDS), Prediction((), 0.3))

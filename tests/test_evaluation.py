@@ -179,6 +179,18 @@ class TestScriptedLLM(unittest.TestCase):
                          voice.DAYDREAM_PROMPT):
             self.assertEqual(classify(template.template), "monologue")
 
+    def test_the_assessment_reads_her_needs_by_level(self):
+        from core.cognition.action_decision_chain import ASSESS_PROMPT
+        from core.needs.maslow_needs import MaslowNeedsSystem
+        from core.needs.needs_prompt import format_needs_for_prompt
+        needs = MaslowNeedsSystem()
+        needs.needs["hunger"].satisfaction, needs.needs["sleep"].satisfaction = 41.6, 12.0
+        needs.needs["security"].satisfaction = 70.0
+        fields = {name: "" for name in ASSESS_PROMPT.input_variables}
+        fields.update(needs_text=format_needs_for_prompt(needs), overall_satisfaction=63.0)
+        reply = json.loads(ScriptedLLM(seed=0).invoke(ASSESS_PROMPT.format(**fields)).content)
+        self.assertEqual(reply["needs"], {"hunger": 42.0, "sleep": 12.0, "safety": 70.0, "overall": 63.0})
+
     def test_messages_are_accepted_and_answers_are_json(self):
         llm = ScriptedLLM(seed=3)
         reply = llm.invoke([HumanMessage(content="You are analyzing how a situation affects someone's emotions.")])
@@ -192,7 +204,8 @@ class TestScriptedLLM(unittest.TestCase):
         prompt = DECIDE_PROMPT.format(
             assessment="{}", deliberation=deliberation, current_plan_step=plan, current_goals=goals,
             learned_lessons=lessons, action_categories="- eat: a meal", destinations="Coupa Cafe",
-            prediction_record="No predictions checked yet.", need_names="hunger, health")
+            prediction_record="No predictions checked yet.", need_names="hunger, health",
+            needs_text="Physiological: hunger 40, health 100 (full)")
         return json.loads(llm.invoke(prompt).content)
 
     def _offer(self, llm, *texts):

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
 from core.needs.maslow_decision_chain import ACTION_KEYS, create_maslow_action_executor
+from core.needs.needs_prompt import need_ceilings
 from core.cognition.asimov_check_chain import create_asimov_check_system
 from core.environment.world_state import (
     create_world_description_system,
@@ -460,12 +461,6 @@ def remember_moment(person, now: datetime, query: str):
         logger.warning("Recalling her own days failed; she decides without them: %s", err)
         return None, 0, time.perf_counter() - started
     return text, count, time.perf_counter() - started
-
-
-def need_ceilings(maslow_needs) -> dict:
-    """The most each need can reach: 100, or more for the growth needs."""
-    return {name: max(100.0, float(getattr(need, "max_satisfaction", 100.0)))
-            for name, need in maslow_needs.needs.items()}
 
 
 def check_prediction(prediction, needs_at_action: dict, needs_after_action: dict, performed: bool,

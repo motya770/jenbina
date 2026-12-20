@@ -18,6 +18,13 @@ from .maslow_needs import (
     create_basic_needs_chain
 )
 
+from .needs_prompt import (
+    format_needs_for_prompt,
+    format_pressing_needs,
+    need_ceilings,
+    pressing_needs,
+)
+
 from .maslow_decision_chain import (
     create_maslow_decision_chain,
     create_maslow_action_executor,
@@ -39,5 +46,11 @@ __all__ = [
     # Decision making
     'create_maslow_decision_chain',
     'create_maslow_action_executor',
-    'create_maslow_goal_setter'
+    'create_maslow_goal_setter',
+
+    # Her needs in a prompt
+    'format_needs_for_prompt',
+    'format_pressing_needs',
+    'need_ceilings',
+    'pressing_needs',
 ] 
