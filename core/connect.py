@@ -7,6 +7,21 @@ from langchain_openai import ChatOpenAI
 
 LLMProvider = Literal["openai", "openai-advanced"]
 
+# The two models she thinks with. OpenAI retires model names (gpt-5-nano now
+# answers 404), so both can be set without a code change.
+DEFAULT_FAST_MODEL = "gpt-5.4-nano"
+DEFAULT_ADVANCED_MODEL = "gpt-5.2"
+
+
+def model_for(provider: str, env: Mapping[str, str] = os.environ) -> str:
+    """The model name for ``provider``: ``JENBINA_FAST_MODEL`` for "openai",
+    ``JENBINA_ADVANCED_MODEL`` for "openai-advanced", else the defaults."""
+    if provider == "openai":
+        return (env.get("JENBINA_FAST_MODEL") or "").strip() or DEFAULT_FAST_MODEL
+    if provider == "openai-advanced":
+        return (env.get("JENBINA_ADVANCED_MODEL") or "").strip() or DEFAULT_ADVANCED_MODEL
+    raise ValueError(f"Unknown provider: {provider}")
+
 
 def timeout_from_env(env: Mapping[str, str] = os.environ) -> float:
     """Use a finite positive timeout, falling back to sixty seconds."""
@@ -25,8 +40,8 @@ def get_llm(provider: LLMProvider = "openai", temperature: float = 1, max_tokens
 
     Args:
         provider: Which LLM service to use
-            - "openai": GPT-5-nano (default, cost-effective and powerful)
-            - "openai-advanced": GPT-5.2 (for complex reasoning tasks)
+            - "openai": the fast model (default; ``JENBINA_FAST_MODEL``)
+            - "openai-advanced": the advanced model (``JENBINA_ADVANCED_MODEL``)
         temperature: Creativity level (0 = deterministic, 1 = creative)
         max_tokens: Optional cap on response length
 
@@ -37,7 +52,7 @@ def get_llm(provider: LLMProvider = "openai", temperature: float = 1, max_tokens
     if provider == "openai":
         # Default: Cost-effective and reliable
         kwargs = dict(
-            model="gpt-5-nano",
+            model=model_for(provider),
             temperature=temperature,
             api_key=os.getenv('OPENAI_API_KEY'),
             timeout=LLM_TIMEOUT_SECONDS,
@@ -50,7 +65,7 @@ def get_llm(provider: LLMProvider = "openai", temperature: float = 1, max_tokens
     elif provider == "openai-advanced":
         # For complex reasoning and meta-cognition
         kwargs = dict(
-            model="gpt-5.2",
+            model=model_for(provider),
             temperature=temperature,
             api_key=os.getenv('OPENAI_API_KEY'),
             timeout=LLM_TIMEOUT_SECONDS,
@@ -77,7 +92,7 @@ def get_json_llm(provider: LLMProvider = "openai", temperature: float = 1):
     """
 
     if provider == "openai" or provider == "openai-advanced":
-        model = "gpt-5.2" if provider == "openai-advanced" else "gpt-5-nano"
+        model = model_for(provider)
         return ChatOpenAI(
             model=model,
             temperature=temperature,

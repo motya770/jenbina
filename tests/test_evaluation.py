@@ -609,7 +609,7 @@ class TestMetricFunctions(unittest.TestCase):
             record(1, action="b", held_back=True, llm_calls={"world": 1, "decide": 1, "goals": 2},
                    events=[{"kind": "goal", "event": "advanced"}, {"kind": "plan", "event": "step_completed"},
                            {"kind": "plan", "event": "completed"}, {"kind": "move"}], location="Coupa Cafe"),
-            record(2, kind="failed", llm_calls={"world": 1}, location="Coupa Cafe",
+            record(2, kind="failed", llm_calls={"world": 1}, location="Coupa Cafe", error="NotFoundError: no such model",
                    goals={"abandoned": 1}, plans={"total": 4, "failed": 1}, active_lessons=3),
         ]
         metrics = compute_metrics(records)
@@ -620,6 +620,9 @@ class TestMetricFunctions(unittest.TestCase):
         })
         self.assertEqual(metrics.robustness["held_back_beats"], 1)
         self.assertEqual(metrics.robustness["failed_beats"], 1)
+        # A failed beat says why: a run that fails must not look like a quiet one.
+        self.assertEqual(len(metrics.robustness["failed_beat_errors"]), 1)
+        self.assertIn("NotFoundError: no such model", metrics.robustness["failed_beat_errors"][0])
         self.assertEqual(metrics.robustness["llm_calls_per_beat_mean"], 2.33)
         self.assertEqual(metrics.robustness["llm_calls_per_beat_max"], 4)
         self.assertEqual(metrics.robustness["llm_calls_per_beat_by_kind"], {"decide": 0.67, "goals": 0.67, "world": 1.0})

@@ -1,7 +1,7 @@
 {
   "name": "Tobin",
   "model": {
-    "model": "gpt-5-nano",
+    "model": "gpt-5.4-nano",
     "params": {
       "reasoning": {
         "effort": "low"

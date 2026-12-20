@@ -155,8 +155,11 @@ def robustness_metrics(records: Sequence[BeatRecord]) -> dict:
     attempted = [r for r in records if r.kind in ATTEMPTED]
     held_back = sum(1 for r in records if r.kind == "beat" and r.held_back)
     failed = sum(1 for r in records if r.kind == "failed")
+    # Why each failed beat failed (cut short): a run that fails must say so.
+    errors = [f"{r.at}: {r.error[:200]}" for r in records if r.kind == "failed" and r.error]
     if any(r.llm_calls is None for r in attempted):
-        return {"held_back_beats": held_back, "failed_beats": failed, "llm_calls_per_beat_mean": None,
+        return {"held_back_beats": held_back, "failed_beats": failed, "failed_beat_errors": errors,
+                "llm_calls_per_beat_mean": None,
                 "llm_calls_per_beat_max": None, "llm_calls_per_beat_by_kind": None}
     totals = [sum(r.llm_calls.values()) for r in attempted]
     by_kind: Counter = Counter()
@@ -165,6 +168,7 @@ def robustness_metrics(records: Sequence[BeatRecord]) -> dict:
     return {
         "held_back_beats": held_back,
         "failed_beats": failed,
+        "failed_beat_errors": errors,
         "llm_calls_per_beat_mean": round(mean(totals), 2) if totals else 0.0,
         "llm_calls_per_beat_max": max(totals) if totals else 0,
         "llm_calls_per_beat_by_kind": {

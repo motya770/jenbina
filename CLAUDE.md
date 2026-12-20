@@ -7,7 +7,7 @@ Jenbina is an open-source AGI (Artificial General Intelligence) simulation — a
 - **Language:** Python 3.10+
 - **UI Framework:** Streamlit
 - **LLM Orchestration:** LangChain
-- **LLM Provider:** OpenAI (GPT-5-nano, GPT-5.2)
+- **LLM Provider:** OpenAI (gpt-5.4-nano for the beats, gpt-5.2 for chat; both set by environment)
 - **Databases:** ChromaDB (vector), Neo4j (graph), SQLite (time-series)
 
 ## Repository Structure
@@ -260,6 +260,8 @@ Copy `.env.example` to `.env` and configure:
 |----------|---------|
 | `OPENAI_API_KEY` | OpenAI API access |
 | `OPENAI_CHAT_MODEL` | Model selection (e.g., `openai-advanced`) |
+| `JENBINA_FAST_MODEL` | The model her beats think with (default: `gpt-5.4-nano`; `gpt-5-nano` was retired by OpenAI and answers 404) |
+| `JENBINA_ADVANCED_MODEL` | The model behind `openai-advanced`: chat and meta-cognition (default: `gpt-5.2`) |
 | `SERPAPI_API_KEY` | Web search integration |
 | `FIREBASE_API_KEY` | Firebase authentication |
 | `FIREBASE_AUTH_DOMAIN` | Firebase auth domain |

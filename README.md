@@ -94,7 +94,7 @@ The result is something between a Tamagotchi and HAL — a virtual being with it
 ┌──────────────────────────────────────────────────────────────────────┐
 │                         OUTSIDE HER PROCESS                          │
 │                                                                      │
-│   OpenAI (gpt-5.2 / gpt-5-nano): every LLM call                      │
+│   OpenAI (gpt-5.2 / gpt-5.4-nano): every LLM call                    │
 │   Minecraft, optional: Node bridge (Mineflayer) + private server     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -194,7 +194,7 @@ Setup, settings and the world's rules are in **[minecraft/README.md](minecraft/R
 | Language | Python 3.10+ | ![Python](https://img.shields.io/badge/-Python-3776AB?logo=python&logoColor=white) |
 | Web UI | Streamlit | ![Streamlit](https://img.shields.io/badge/-Streamlit-FF4B4B?logo=streamlit&logoColor=white) |
 | LLM Orchestration | LangChain | ![LangChain](https://img.shields.io/badge/-LangChain-1C3C3C?logo=langchain&logoColor=white) |
-| LLM | OpenAI (gpt-5.2, gpt-5-nano) | ![OpenAI](https://img.shields.io/badge/-OpenAI-412991?logo=openai&logoColor=white) |
+| LLM | OpenAI (gpt-5.2, gpt-5.4-nano) | ![OpenAI](https://img.shields.io/badge/-OpenAI-412991?logo=openai&logoColor=white) |
 | Vector Memory | ChromaDB | ![ChromaDB](https://img.shields.io/badge/-ChromaDB-FF6F00) |
 | Graph Memory | Neo4j | ![Neo4j](https://img.shields.io/badge/-Neo4j-4581C3?logo=neo4j&logoColor=white) |
 | Relational DB | SQLite | ![SQLite](https://img.shields.io/badge/-SQLite-003B57?logo=sqlite&logoColor=white) |
