@@ -78,6 +78,51 @@ class TestDeprivationClock(unittest.TestCase):
             live(needs, 0.25, start=START + timedelta(hours=COLLAPSE_AFTER_HOURS - 0.25))
         self.assertTrue(needs.collapsed)
 
+    def test_an_interrupted_deprivation_starts_a_new_clock(self):
+        needs = fresh()
+        needs.needs["hunger"].satisfaction = 5.0
+        with steady():
+            live(needs, 3)
+        self.assertGreater(needs.deprivation_hours["hunger"], 2.9)
+        health = needs.get_need_satisfaction("health")
+        # An action lifts hunger just above critical; by the next update decay
+        # has taken it below again. The old three hours are not carried on.
+        needs.needs["hunger"].satisfaction = 21.0
+        with steady():
+            needs.update_all_needs(time_delta=timedelta(hours=1), now=START + timedelta(hours=4))
+        self.assertAlmostEqual(needs.deprivation_hours["hunger"], 0.875)
+        # A new grace period: no health drained for this hunger this hour
+        # (only the health need's own ordinary decay).
+        self.assertGreaterEqual(needs.get_need_satisfaction("health"), health - 2.0 - 1e-9)
+
+    def test_an_interrupted_empty_sleep_starts_a_new_clock(self):
+        needs = fresh()
+        needs.needs["sleep"].satisfaction = 0.0
+        with steady():
+            live(needs, COLLAPSE_AFTER_HOURS - 0.25)
+        needs.needs["sleep"].satisfaction = 0.5          # a nap lifts it off zero
+        with steady():
+            needs.update_all_needs(time_delta=STEP, now=START + timedelta(hours=COLLAPSE_AFTER_HOURS))
+        self.assertEqual(needs.get_need_satisfaction("sleep"), 0.0)
+        self.assertFalse(needs.collapsed)
+        self.assertAlmostEqual(needs.sleep_empty_hours, 0.25 - 0.5 / 4.0)
+
+    def test_the_crossing_follows_the_decay_actually_drawn(self):
+        # Sleep decays 4 an hour nominally; this hour it fell 20% faster, so
+        # from 4.0 it reached zero after 50 minutes, not at the hour's end.
+        needs = fresh()
+        needs.needs["sleep"].satisfaction = 4.0
+        with patch("core.needs.maslow_needs.random.uniform", return_value=1.2):
+            needs.update_all_needs(time_delta=timedelta(hours=1), now=START + timedelta(hours=1))
+        self.assertEqual(needs.get_need_satisfaction("sleep"), 0.0)
+        self.assertAlmostEqual(needs.sleep_empty_hours, 1.0 / 6.0)
+        # Hunger from 21 at 0.8 x 8 = 6.4 an hour: below 20 after 1/6.4 hour.
+        needs = fresh()
+        needs.needs["hunger"].satisfaction = 21.0
+        with patch("core.needs.maslow_needs.random.uniform", return_value=0.8):
+            needs.update_all_needs(time_delta=timedelta(hours=1), now=START + timedelta(hours=1))
+        self.assertAlmostEqual(needs.deprivation_hours["hunger"], 1.0 - 1.0 / 6.4)
+
     def test_a_skipped_need_is_judged_by_the_value_it_has(self):
         """A need a real world's body owns keeps its value and its clock follows it."""
         needs = fresh()
