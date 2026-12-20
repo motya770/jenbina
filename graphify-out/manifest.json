@@ -66,9 +66,9 @@
     "semantic_hash": "45a3bbb02ebc9ee2109ef0c9a54affe4"
   },
   "core/cognition/action_decision_chain.py": {
-    "mtime": 1797721289.3905602,
-    "seen": 1797721354.6711907,
-    "ast_hash": "857ffeb4ca8353284ce314ece8f53ee8",
+    "mtime": 1797807335.28956,
+    "seen": 1797807378.9505339,
+    "ast_hash": "0adf9ff29c88f13c9dc9fbddd9c5e530",
     "semantic_hash": ""
   },
   "core/cognition/asimov_check_chain.py": {
@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "core/environment/world_state.py": {
-    "mtime": 1797721266.870983,
-    "seen": 1797721354.6712213,
-    "ast_hash": "09ee29638c41736a9dd8e1d54f4b70d8",
+    "mtime": 1797807335.28956,
+    "seen": 1797807378.9505858,
+    "ast_hash": "81f0a5507fb75812ec41ae6107c144cf",
     "semantic_hash": ""
   },
   "core/fix_llm_json.py": {
@@ -264,10 +264,10 @@
     "semantic_hash": ""
   },
   "core/needs/__init__.py": {
-    "mtime": 1797637947.7543664,
-    "seen": 1797644393.613012,
-    "ast_hash": "c4dc13ef67aa4dd865a63045027808ff",
-    "semantic_hash": "c4dc13ef67aa4dd865a63045027808ff"
+    "mtime": 1797807335.28956,
+    "seen": 1797807378.9506633,
+    "ast_hash": "67834572b5499ec2fb4c2bc65dacb414",
+    "semantic_hash": ""
   },
   "core/needs/maslow_decision_chain.py": {
     "mtime": 1797643205.8795342,
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "core/simulation_runner.py": {
-    "mtime": 1797801666.4545538,
-    "seen": 1797801994.9932556,
-    "ast_hash": "4d903bd8f4b7484d04b354274146d277",
+    "mtime": 1797807335.2932851,
+    "seen": 1797807378.9506962,
+    "ast_hash": "108739a4282f452d4b5954a439c8315c",
     "semantic_hash": ""
   },
   "core/social/__init__.py": {
@@ -468,9 +468,9 @@
     "semantic_hash": "76e7cfe8bc3c7e600d2f50e921038a02"
   },
   "tests/test_action_decision_chain.py": {
-    "mtime": 1797720800.5195518,
-    "seen": 1797721354.6713657,
-    "ast_hash": "38badc803117ea767939079b9e6aceb3",
+    "mtime": 1797807335.2932851,
+    "seen": 1797807378.95083,
+    "ast_hash": "45938173cb92b4ff65f1918f6d6740e4",
     "semantic_hash": ""
   },
   "tests/test_chain_integration.py": {
@@ -702,9 +702,9 @@
     "semantic_hash": "84ecd6773e6e01508f36ca4090e042d3"
   },
   "CLAUDE.md": {
-    "mtime": 1797801886.6665318,
-    "seen": 1797801994.9934044,
-    "ast_hash": "6fafdcf1f889b77e10b633f405a8e313",
+    "mtime": 1797807335.2855601,
+    "seen": 1797807378.9510221,
+    "ast_hash": "7c9a53d15d53d438de2834d568bcedb3",
     "semantic_hash": ""
   },
   "CURRENT_ARCHITECTURE_DIAGRAMS.md": {
@@ -1644,9 +1644,9 @@
     "semantic_hash": ""
   },
   "core/evaluation/scripted_llm.py": {
-    "mtime": 1797721289.3914645,
-    "seen": 1797721354.6712303,
-    "ast_hash": "7c74a64db70038f0dfd5342a672402a4",
+    "mtime": 1797807335.28956,
+    "seen": 1797807378.9506025,
+    "ast_hash": "b18a315933ab0369a6d1584bca9d96c3",
     "semantic_hash": ""
   },
   "core/evaluation/world.py": {
@@ -1698,9 +1698,9 @@
     "semantic_hash": ""
   },
   "tests/test_evaluation.py": {
-    "mtime": 1797801912.3850179,
-    "seen": 1797801994.9933445,
-    "ast_hash": "56fac217dacb63d42d811530c316d1c9",
+    "mtime": 1797807335.29356,
+    "seen": 1797807378.9508917,
+    "ast_hash": "c6b52df4d4010230b9f04ae680772baa",
     "semantic_hash": ""
   },
   "tests/test_no_private_output.py": {
@@ -1722,9 +1722,9 @@
     "semantic_hash": ""
   },
   "core/learning/prediction.py": {
-    "mtime": 1797801666.4522755,
-    "seen": 1797801994.9932303,
-    "ast_hash": "5bd668cde15aa83879b44dbef1aa803d",
+    "mtime": 1797807335.28956,
+    "seen": 1797807378.950649,
+    "ast_hash": "572f2ff86ccee1fd4460b4edb8c664d2",
     "semantic_hash": ""
   },
   "tests/test_plan_commitment.py": {
@@ -1734,15 +1734,27 @@
     "semantic_hash": ""
   },
   "tests/test_prediction.py": {
-    "mtime": 1797801666.455855,
-    "seen": 1797801994.9933798,
-    "ast_hash": "9f3952525def17e8d54098d63cfabaff",
+    "mtime": 1797807335.2951715,
+    "seen": 1797807378.95097,
+    "ast_hash": "af2904e0295e53504d273fe5796ce9eb",
     "semantic_hash": ""
   },
   "core/evaluation/call_counter.py": {
     "mtime": 1797801766.6789606,
     "seen": 1797801994.9931536,
     "ast_hash": "72ba8f072404915c5192d32ee8d8a26a",
+    "semantic_hash": ""
+  },
+  "core/needs/needs_prompt.py": {
+    "mtime": 1797807335.2932851,
+    "seen": 1797807378.9506698,
+    "ast_hash": "0b5b0c55320ce1dc12fc65941fe67f51",
+    "semantic_hash": ""
+  },
+  "tests/test_needs_prompt.py": {
+    "mtime": 1797807335.2951715,
+    "seen": 1797807378.9509516,
+    "ast_hash": "37021314aa7e9e1cb80e3ce338f7a3db",
     "semantic_hash": ""
   },
   "minecraft/bridge/package-lock.json": {
