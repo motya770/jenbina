@@ -21,6 +21,8 @@ Resolver = Callable[[Any], Optional[str]]
 DecisionOf = Callable[[LabelledAction], dict]
 Target = Literal["key", "destination"]
 NONE_LABEL = "None"
+# What the confusion table shows for a case on which the resolver raised.
+ERROR_LABEL = "<error>"
 
 
 def _label(value: Optional[str]) -> str:
@@ -47,6 +49,8 @@ class CreditingScore:
     # expected label -> {"total": n, "correct": n, "got": {label: count}}
     confusion: dict[str, dict[str, Any]] = field(default_factory=dict)
     misses: list[Miss] = field(default_factory=list)
+    # Cases on which the resolver raised: each is also a miss, whatever its label.
+    errors: int = 0
 
     @property
     def accuracy(self) -> float:
@@ -55,7 +59,7 @@ class CreditingScore:
     def to_dict(self) -> dict:
         return {
             "target": self.target, "total": self.total, "correct": self.correct,
-            "accuracy": round(self.accuracy, 4), "confusion": self.confusion,
+            "accuracy": round(self.accuracy, 4), "errors": self.errors, "confusion": self.confusion,
             "misses": [miss.to_dict() for miss in self.misses],
         }
 
@@ -71,12 +75,13 @@ def score(
 
     With ``takes="decision"`` the resolver is given ``decision_of(case)``,
     by default ``case.decision`` (the sentence alone). A resolver that raises
-    is scored as answering ``None`` for that case, so one bad sentence cannot
-    hide the rest of the result.
+    on a case misses it, whatever its label (a crash is never right, not even
+    where the answer is ``None``), and is counted in ``errors``; one bad
+    sentence cannot hide the rest of the result.
     """
     if target not in ("key", "destination"):
         raise ValueError(f"Unknown target {target!r}: use 'key' or 'destination'.")
-    total = correct = 0
+    total = correct = errors = 0
     confusion: dict[str, dict[str, Any]] = {}
     misses: list[Miss] = []
     for case in cases:
@@ -86,12 +91,18 @@ def score(
         else:
             argument = case.text
         try:
-            got = resolver(argument)
-        except Exception:  # noqa: BLE001 - a crashing resolver is a wrong answer
-            got = None
+            got, raised = resolver(argument), None
+        except Exception as err:  # noqa: BLE001 - a crashing resolver is a wrong answer
+            got, raised = None, err
         total += 1
         row = confusion.setdefault(_label(expected), {"total": 0, "correct": 0, "got": Counter()})
         row["total"] += 1
+        if raised is not None:
+            errors += 1
+            row["got"][ERROR_LABEL] += 1
+            note = f"raised {type(raised).__name__}" + (f"; {case.note}" if case.note else "")
+            misses.append(Miss(case.text, expected, None, note))
+            continue
         row["got"][_label(got)] += 1
         if got == expected:
             correct += 1
@@ -100,7 +111,7 @@ def score(
             misses.append(Miss(case.text, expected, got, case.note))
     for row in confusion.values():
         row["got"] = dict(row["got"].most_common())
-    return CreditingScore(target, total, correct, dict(sorted(confusion.items())), misses)
+    return CreditingScore(target, total, correct, dict(sorted(confusion.items())), misses, errors)
 
 
 def current_resolvers() -> tuple[Resolver, Resolver]:
@@ -157,7 +168,8 @@ def score_decisions() -> dict[str, tuple[CreditingScore, CreditingScore]]:
 
 def format_score(result: CreditingScore, show_misses: int = 0) -> str:
     """A few lines for a terminal: accuracy, the worst keys, and some misses."""
-    lines = [f"{result.target:<12} {result.correct}/{result.total} = {result.accuracy:.1%}"]
+    lines = [f"{result.target:<12} {result.correct}/{result.total} = {result.accuracy:.1%}"
+             + (f" ({result.errors} raised)" if result.errors else "")]
     worst = sorted(
         ((name, row) for name, row in result.confusion.items() if row["correct"] < row["total"]),
         key=lambda item: (item[1]["correct"] / item[1]["total"], item[0]),

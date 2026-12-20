@@ -16,7 +16,7 @@ from langchain.schema import HumanMessage
 from core.environment.location_system import PaloAltoLocationSystem
 from core.evaluation import (
     ACTION_CASES, BeatRecord, ScriptedLLM, UnknownPromptError, average, compute_metrics,
-    format_table, replay, score, score_current, score_decisions,
+    format_score, format_table, replay, score, score_current, score_decisions,
 )
 from core.evaluation.action_cases import ACTION_KEYS, LabelledAction
 from core.evaluation.metrics import longest_run
@@ -93,7 +93,13 @@ class TestScorer(unittest.TestCase):
         def broken(text):
             raise RuntimeError("bad")
 
-        self.assertEqual(score(broken, "key", self.CASES).correct, 1)   # None is right once
+        crashed = score(broken, "key", self.CASES)
+        # A crash is a miss even where the label is None, and counted apart.
+        self.assertEqual((crashed.correct, crashed.errors, len(crashed.misses)), (0, 3, 3))
+        self.assertEqual(crashed.confusion["None"], {"total": 1, "correct": 0, "got": {"<error>": 1}})
+        self.assertTrue(all(m.note.startswith("raised RuntimeError") for m in crashed.misses))
+        self.assertIn("(3 raised)", format_score(crashed))
+        self.assertEqual(result.errors, 0)
         with self.assertRaises(ValueError):
             score(lambda text: None, "place", self.CASES)
 

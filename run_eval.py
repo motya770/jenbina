@@ -63,8 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     decisions = score_decisions()
     print("\nFrom the decision (resolve_consequences; falls back to the sentence):")
     for name, (key_score, place_score) in decisions.items():
+        raised = key_score.errors + place_score.errors
         print(f"  {name:<16} key {key_score.correct}/{key_score.total} = {key_score.accuracy:.1%}   "
-              f"destination {place_score.correct}/{place_score.total} = {place_score.accuracy:.1%}")
+              f"destination {place_score.correct}/{place_score.total} = {place_score.accuracy:.1%}"
+              f"{f'   ({raised} raised)' if raised else ''}")
 
     seeds = args.seeds or [args.seed]
     runs = []
