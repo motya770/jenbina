@@ -9,9 +9,5 @@ neo4j==5.28.2
 requests==2.34.2
 oauthlib==4.0.1
 pillow==10.4.0
-pytest==8.4.1
-pytest-cov==6.2.1
-pytest-playwright>=0.5.0
-pytest-timeout>=2.2.0
 python-dotenv==1.1.0
 streamlit-google-auth==1.1.8
