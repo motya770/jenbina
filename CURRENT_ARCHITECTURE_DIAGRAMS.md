@@ -1,3 +1,5 @@
+> This document describes the architecture as of February 2026. For the current architecture, see [README.md](README.md).
+
 # Jenbina - Current System Architecture Diagrams
 
 ## 1. ENTITY-RELATIONSHIP DIAGRAM (ERD)

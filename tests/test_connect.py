@@ -10,6 +10,9 @@ from core.connect import (
     get_json_llm,
     get_recommended_llm,
     RECOMMENDED_CONFIGS,
+    DEFAULT_ADVANCED_MODEL,
+    DEFAULT_FAST_MODEL,
+    model_for,
 )
 
 
@@ -22,7 +25,7 @@ class TestGetLlm(unittest.TestCase):
         result = get_llm(provider="openai", temperature=0.5)
         mock_chat.assert_called_once()
         call_kwargs = mock_chat.call_args
-        self.assertEqual(call_kwargs.kwargs["model"], "gpt-5-nano")
+        self.assertEqual(call_kwargs.kwargs["model"], DEFAULT_FAST_MODEL)
         self.assertEqual(call_kwargs.kwargs["temperature"], 0.5)
         self.assertEqual(call_kwargs.kwargs["timeout"], 60.0)
         self.assertEqual(call_kwargs.kwargs["max_retries"], 1)
@@ -75,7 +78,7 @@ class TestGetJsonLlm(unittest.TestCase):
         mock_chat.return_value = MagicMock()
         get_json_llm(provider="openai", temperature=0)
         call_kwargs = mock_chat.call_args
-        self.assertEqual(call_kwargs.kwargs["model"], "gpt-5-nano")
+        self.assertEqual(call_kwargs.kwargs["model"], DEFAULT_FAST_MODEL)
         self.assertEqual(call_kwargs.kwargs["timeout"], 60.0)
         self.assertEqual(call_kwargs.kwargs["max_retries"], 1)
         self.assertEqual(
@@ -163,6 +166,35 @@ class TestGetRecommendedLlm(unittest.TestCase):
         get_recommended_llm(use_case="nonexistent")
         mock_get_llm.assert_called_once_with(provider="openai", temperature=0)
 
+
+
+class TestModelNames(unittest.TestCase):
+    """The model names come from the environment, with defaults that exist."""
+
+    def test_defaults(self):
+        self.assertEqual(model_for("openai", {}), DEFAULT_FAST_MODEL)
+        self.assertEqual(model_for("openai-advanced", {}), DEFAULT_ADVANCED_MODEL)
+        self.assertNotEqual(DEFAULT_FAST_MODEL, "gpt-5-nano")   # retired by OpenAI: it answers 404
+
+    def test_the_environment_names_the_models(self):
+        env = {"JENBINA_FAST_MODEL": " small-one ", "JENBINA_ADVANCED_MODEL": "big-one"}
+        self.assertEqual(model_for("openai", env), "small-one")
+        self.assertEqual(model_for("openai-advanced", env), "big-one")
+        self.assertEqual(model_for("openai", {"JENBINA_FAST_MODEL": "  "}), DEFAULT_FAST_MODEL)
+
+    def test_an_unknown_provider_is_refused(self):
+        with self.assertRaises(ValueError):
+            model_for("someone-else", {})
+
+    @patch("core.connect.ChatOpenAI")
+    def test_both_factories_use_the_configured_names(self, mock_chat):
+        with patch.dict(os.environ, {"JENBINA_FAST_MODEL": "small-one", "JENBINA_ADVANCED_MODEL": "big-one"}):
+            get_llm(provider="openai")
+            get_json_llm(provider="openai")
+            get_llm(provider="openai-advanced")
+            get_json_llm(provider="openai-advanced")
+        self.assertEqual([c.kwargs["model"] for c in mock_chat.call_args_list],
+                         ["small-one", "small-one", "big-one", "big-one"])
 
 if __name__ == "__main__":
     unittest.main()

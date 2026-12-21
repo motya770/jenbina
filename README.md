@@ -94,7 +94,7 @@ The result is something between a Tamagotchi and HAL — a virtual being with it
 ┌──────────────────────────────────────────────────────────────────────┐
 │                         OUTSIDE HER PROCESS                          │
 │                                                                      │
-│   OpenAI (gpt-5.2 / gpt-5-nano): every LLM call                      │
+│   OpenAI (gpt-5.2 / gpt-5.4-nano): every LLM call                    │
 │   Minecraft, optional: Node bridge (Mineflayer) + private server     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -108,7 +108,7 @@ Jenbina is one being, not a simulation someone steps through:
 - **Beats** — while her host is running she takes a moment of life (a "beat") every 15 minutes: she looks at her world, thinks, decides, acts, and her needs and mood move with what happened.
 - **Sleep and wake** — she falls asleep and wakes on her own rhythm. Asleep, she takes no decisions and makes no LLM calls; a message can wake her.
 - **Honest lost time** — when her host was not running, she notices the gap on return instead of pretending it did not happen, and is not punished for it.
-- **Private conversations** — what one person says to her stays out of her conversations with everyone else, and chat stays responsive while a beat is under way.
+- **Private conversations** — what one person says to her, and who they are, stays out of her conversations with everyone else: she can mention that she talked with other people today, never who or what was said. Chat stays responsive while a beat is under way.
 - **A bounded bill** — beats are capped per day (80 by default) and back off when the LLM provider is failing.
 
 ### The Home Screen
@@ -131,8 +131,18 @@ The core motivation engine. Jenbina progresses through five levels of needs, eac
 
 Needs decay over time and drive action selection — Jenbina prioritizes what she needs most.
 
-### Hybrid Memory System
-Three databases working together to mirror how human memory works:
+Going without has real consequences. Once food, drink, sleep or shelter has been critical for more than two hours, her health drains faster the longer it lasts, and slowly comes back once nothing is critical; it never falls below a small floor, so she grows very weak but does not die. While her health is critical, her social, esteem and growth needs barely grow, and after two hours with no sleep left at all she collapses into sleep at any hour. Her decisions are told plainly when her body is in trouble, and each consequence appears on her timeline when it begins and ends.
+
+### Memory of Her Own Life
+She remembers her own days. Every moment she lives is already on her timeline; her memory reads those life events back as short first-person episodes (what she did, where, what came of it, what she held back from, her moods, goals, plans, body and sleep), each with an importance drawn from what happened: a large change in how she felt, an action she held back from, a goal reached, a first visit to a place, a talk in her world.
+
+- **When she decides** — before each decision she recalls the five episodes that best fit the moment (her place, the time of day, her lowest needs, her goals and plan), ranked by recency, importance and relevance, plus her last day summaries. Recall is plain Python over her recent life events: no LLM call and a few milliseconds per beat.
+- **When she talks** — a chat reply is given her last days and the three moments the message calls up.
+- **When she sleeps** — falling asleep, she looks back on the day with one LLM call: a few sentences, what she learned and the mood of the day. It is kept as that day's summary, appears on her timeline, and what she learned shapes her values. A being kept awake looks back once a day at 04:00.
+- **Only her own life** — every account sees the same Jenbina, so this memory never holds anything from a chat: no message, no name, no dossier or insight. A message is only used to search it. In her Minecraft world she remembers that she talked and with whom, never what a player said.
+
+### Hybrid Memory System (not on the live path)
+`HybridMemorySystem` is an earlier design that is built only in tests; the live being uses the memory above and per-person chat memory. Three databases working together to mirror how human memory works:
 
 - **ChromaDB** — Vector database for semantic/contextual memory. Stores conversations as embeddings and retrieves relevant context via similarity search.
 - **Neo4j** — Graph database tracking relationships between people, locations, and events. Knows who Jenbina has met, where she's been, and how interactions connect.
@@ -141,7 +151,7 @@ Three databases working together to mirror how human memory works:
 ### Cognition Layer
 - **Meta-Cognition** — Self-reflection, cognitive bias detection, strategy optimization
 - **Inner Monologue** — Stream-of-consciousness thinking before decisions
-- **Action Decision Chain** — Selects actions based on need priority and world state
+- **Action Decision Chain** — Selects actions based on need priority and world state. Next to the sentence shown on the timeline, the decision names what it means: the need it serves (one of the fixed action keys), where it takes her, whether it follows her current plan step, which goals it advances and which lessons it applies, and how confident she is. Needs, her place, goals, plans and lessons follow those answers; the sentence is only read by keyword when an answer is missing or invalid.
 - **Asimov Safety Check** — Validates actions against ethical guardrails
 - **Curiosity System** — Drives exploration and learning behavior
 - **Goals, Planning and Working Memory** — Short-, mid- and long-term goals, plans toward them, and a short-term context for the current moment
@@ -149,7 +159,7 @@ Three databases working together to mirror how human memory works:
 ### Her World
 Jenbina lives in one of two worlds, chosen with `JENBINA_WORLD`.
 
-**Palo Alto (default)** — a world described to her, based on Palo Alto, CA:
+**Palo Alto (default)** — a world described to her, based on Palo Alto, CA (needs and moves follow what her decision says it means):
 - Real location data (parks, cafes, libraries, venues)
 - Weather simulation and day/night cycles
 - Dynamic event generation
@@ -184,7 +194,7 @@ Setup, settings and the world's rules are in **[minecraft/README.md](minecraft/R
 | Language | Python 3.10+ | ![Python](https://img.shields.io/badge/-Python-3776AB?logo=python&logoColor=white) |
 | Web UI | Streamlit | ![Streamlit](https://img.shields.io/badge/-Streamlit-FF4B4B?logo=streamlit&logoColor=white) |
 | LLM Orchestration | LangChain | ![LangChain](https://img.shields.io/badge/-LangChain-1C3C3C?logo=langchain&logoColor=white) |
-| LLM | OpenAI (gpt-5.2, gpt-5-nano) | ![OpenAI](https://img.shields.io/badge/-OpenAI-412991?logo=openai&logoColor=white) |
+| LLM | OpenAI (gpt-5.2, gpt-5.4-nano) | ![OpenAI](https://img.shields.io/badge/-OpenAI-412991?logo=openai&logoColor=white) |
 | Vector Memory | ChromaDB | ![ChromaDB](https://img.shields.io/badge/-ChromaDB-FF6F00) |
 | Graph Memory | Neo4j | ![Neo4j](https://img.shields.io/badge/-Neo4j-4581C3?logo=neo4j&logoColor=white) |
 | Relational DB | SQLite | ![SQLite](https://img.shields.io/badge/-SQLite-003B57?logo=sqlite&logoColor=white) |
@@ -206,7 +216,7 @@ jenbina/
 │   ├── timeline/             # The log of her life events
 │   ├── person/               # Persona representation & state
 │   ├── needs/                # Maslow's hierarchy implementation
-│   ├── memory/               # Hybrid memory (Chroma + Neo4j + SQLite)
+│   ├── memory/               # Her autobiographical memory; chat memory; hybrid memory (tests only)
 │   ├── working_memory/       # Short-term context
 │   ├── cognition/            # Meta-cognition, decisions, safety checks
 │   ├── environment/          # The Palo Alto world: locations, weather, events
@@ -234,6 +244,7 @@ jenbina/
 ├── jenbina_memory/           # Persistent data directory (gitignored)
 ├── run_app.py                # Launcher for the app
 ├── run_heartbeat.py          # Host her without a UI
+├── run_eval.py               # Measure her behaviour (no API key needed)
 ├── requirements.txt
 ├── .env.example              # Template for settings and keys
 ├── INSTALL.md                # Detailed installation guide
@@ -251,7 +262,7 @@ export OPENAI_API_KEY="your_openai_api_key_here"
 streamlit run core/app.py
 ```
 
-Her heart beats for as long as the app is running. For detailed setup instructions (Neo4j, environment variables, API keys), see **[INSTALL.md](INSTALL.md)**.
+Her heart beats for as long as the app is running. For detailed setup instructions (Google sign-in, environment variables, the heartbeat runner), see **[INSTALL.md](INSTALL.md)**.
 
 ### Without the UI
 
@@ -260,6 +271,15 @@ Her heart beats for as long as the app is running. For detailed setup instructio
 ```bash
 python run_heartbeat.py          # keep her heart running
 python run_heartbeat.py --once   # take one beat and exit
+```
+
+### Measuring her behaviour
+
+`run_eval.py` scores how her chosen actions are credited on labelled sentences and replays a day of her life with a scripted LLM, printing metrics to compare before and after a change. `--live` uses the real LLMs and costs real API calls.
+
+```bash
+python run_eval.py                       # one day, seed 0
+python run_eval.py --seeds 0 1 2 --json eval.json
 ```
 
 ### In Minecraft
@@ -338,8 +358,6 @@ The concept draws from electronic Tamagotchi toys of the 1990s — but instead o
 
 ## Future Directions
 
-- Autobiographical memory of her own life, and memory consolidation during sleep
-- Real stakes: consequences when her needs go unmet
 - More beings like her in her world, and things to do together with the ones who live there
 - Integrating multiple LLMs with different specializations into a unified system
 - Dynamic learning system that adds new actions and needs over time

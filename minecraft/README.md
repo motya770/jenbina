@@ -108,7 +108,7 @@ running when it stops; stop them yourself with `pkill -f "main.js --profiles"`,
 
 Mira and Tobin are two others who can live in her world. Each is an agent of
 [Mindcraft](https://github.com/mindcraft-bots/mindcraft), someone else's
-open-source program, with its own small LLM (`gpt-5-nano`). Mira is warm and
+open-source program, with its own small LLM (`gpt-5.4-nano`). Mira is warm and
 curious and likes building; Tobin is quiet and practical, with a dry sense of
 humour. Their characters are in `minecraft/inhabitants/`.
 

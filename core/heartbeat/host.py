@@ -21,10 +21,11 @@ from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAIT, WAKE,
     RhythmConfig, Situation, Step, beats_today, decide, lost_time, next_beat_at,
 )
-from core.heartbeat.store import BeingStore, make_owner_id
+from core.heartbeat.store import BeingStore, address_name, make_owner_id
+from core.memory.autobiography import Autobiography, life_day, day_start, look_back, make_day_review
 from core.person.person import Person
 from core.simulation_runner import run_single_iteration_headless
-from core.timeline import LifeEventLog, format_duration, make_gap, make_sleep, make_wake
+from core.timeline import LifeEventLog, format_duration, make_body, make_gap, make_sleep, make_wake
 
 
 logger = logging.getLogger("jenbina.heartbeat")
@@ -35,6 +36,14 @@ EXIT_PATIENCE_SECONDS = 3.0
 
 class NotHostingError(RuntimeError):
     """She is not (or no longer) living in this process."""
+
+
+class ChatRefused(Exception):
+    """A message refused under the mind lock; ``notice`` says why, kindly."""
+
+    def __init__(self, notice: str):
+        super().__init__(notice)
+        self.notice = notice
 
 
 _PROCESS_HOST = "_jenbina_process_host"
@@ -65,6 +74,14 @@ class ChatTurn:
     last_responses: dict
     history: list
     event_log: LifeEventLog
+    # How she addresses this person; their key identifies them.
+    display_name: str = "User"
+
+
+def holds_key(person, key: str) -> bool:
+    """Whether ``person`` already keeps anything under ``key``."""
+    check = getattr(type(person), "holds_person_key", None)
+    return check is not None and check(person, key) is True
 
 
 @dataclass
@@ -84,8 +101,8 @@ class HeartStatus:
 class _MindLockRelease(BaseCallbackHandler):
     """Lets go of the mind lock while a beat only waits for an LLM.
 
-    A moment of her life is about ten LLM calls and two minutes, nearly all of
-    it waiting on the network. Holding the mind lock through that wait made a
+    A moment of her life is about eight LLM calls and a minute or two, nearly
+    all of it waiting on the network. Holding the mind lock through that wait made a
     chat message queue behind the whole moment. The beat thread now releases
     the lock for the length of each LLM wait and takes it back before it
     touches her state again, so a message is answered in between: she thinks
@@ -176,6 +193,9 @@ class JenbinaHost:
         self.person: Person
         self.situation = Situation.fresh(clock())
         self.event_log = LifeEventLog(store)
+        # Her memory of her own life: read from her life events, with one
+        # summary per day kept in the store.
+        self.autobiography = Autobiography(self.event_log, store, clock=clock)
         self.lock = threading.RLock()
         self.hosting = False
         self.debug_iterations = []
@@ -198,6 +218,11 @@ class JenbinaHost:
         self._pending_gap = None
         # Set under the mind lock; she is logged out once it has been let go.
         self._leave_asked = False
+        # (day, until) of a day to look back on, asked for under the mind lock
+        # and done once it has been let go (see _look_back_if_asked).
+        self._look_back_asked = None
+        # A sleepless being looks back once per day at the day boundary.
+        self._boundary_day_tried = None
 
     def _watch(self, llm) -> None:
         """Attach the lock-releasing callback to an LLM the beats use."""
@@ -245,7 +270,9 @@ class JenbinaHost:
                 self.store.release_lease(self.owner)
                 raise
             self.person = person
+            self.person.autobiography = self.autobiography
             self.situation = situation
+            self._restore_reflection()
             self.debug_iterations = []
             self._people = {}
             self._holder = None
@@ -331,8 +358,13 @@ class JenbinaHost:
             self.stop()
 
     def _heart_loop(self) -> None:
+        # One failed pass must not end her heart. A lost lease or a stop
+        # request sets ``_stop``, which this loop still obeys.
         while not self._stop.wait(self.config.loop_period_seconds):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - keep beating; the next pass retries
+                logger.exception("Jenbina's heart pass raised; her heart keeps beating.")
 
     def _pulse_loop(self) -> None:
         while not self._stop.wait(self.config.loop_period_seconds):
@@ -379,6 +411,7 @@ class JenbinaHost:
             return self._tick()
         finally:
             self._leave_world_if_asked()
+            self._look_back_if_asked()
 
     def _tick(self) -> Step:
         try:
@@ -388,10 +421,16 @@ class JenbinaHost:
                 now = self.clock()
                 try:
                     self._check_lost_time(now)
-                    if self._take_step_request(now):
+                    if not self.config.sleep_enabled:
+                        self._ask_look_back_at_day_boundary(now)
+                    collapsed = self.person.maslow_needs.collapsed
+                    # A collapse overrides a requested moment only when she can
+                    # sleep; kept awake, decide() never acts on it either.
+                    must_sleep = collapsed and self.config.sleep_enabled
+                    if not must_sleep and self._take_step_request(now):
                         self._beat(now)
                         return Step(BEAT, "requested")
-                    step = decide(self.situation, now, self.config)
+                    step = decide(self.situation, now, self.config, collapsed=collapsed)
                     if step.kind == BEAT:
                         self._beat(now)
                     elif step.kind == SLEEP_TICK:
@@ -429,6 +468,7 @@ class JenbinaHost:
                 # can stop in the middle of one; she must not act after that.
                 "still_hosting": lambda: self.hosting,
                 "proactive_target": choose_outreach_target(self.person, self.store.people(), now),
+                "clock": self.clock,
             }
             result = self.iteration_fn(
                 person=self.person, llm_json_mode=self.llm_json_mode,
@@ -467,18 +507,40 @@ class JenbinaHost:
             # before it saves, and stops being the one allowed to let go.
             self._llm_wait.retake()
             self._beat_thread = None
+            self._keep_reflection()
             if not self.hosting:
                 # Abandoned mid-beat: a call to the world that was already
                 # under way may have left her logged in there.
                 self._leave_asked = True
             del self.debug_iterations[:-self.config.debug_limit]
             self._busy, self._stage = False, "idle"
+            if self.hosting:
+                self._note_body(self.clock())
             self.save()
         return succeeded
+
+    def _restore_reflection(self) -> None:
+        """Give her thinking back the note it left itself before a restart."""
+        restore = getattr(self.meta_cognitive_system, "restore_reflection", None)
+        if callable(restore):
+            restore(self.situation.reflection)
+
+    def _keep_reflection(self) -> None:
+        """Save the latest note her thinking left itself, with her situation."""
+        latest = getattr(self.meta_cognitive_system, "last_reflection", None)
+        if isinstance(latest, str):
+            self.situation.reflection = latest
 
     def _record(self, event, now: datetime) -> None:
         event.created_at = now
         self.event_log.record(event)
+
+    def _note_body(self, now: datetime) -> None:
+        """Put on her timeline each consequence of unmet needs that began or ended."""
+        needs = self.person.maslow_needs
+        for condition, started in needs.take_body_changes():
+            health = needs.get_need_satisfaction("health")
+            self._record(make_body(condition, started, needs.deprived_needs(), health), now)
 
     def _start_world(self) -> None:
         """Start a real world's own processes; a described world has none."""
@@ -536,7 +598,58 @@ class JenbinaHost:
         s.phase = ASLEEP
         s.last_sleep_tick_at = now
         s.interrupted_sleep_started_at = s.woken_by_message_at = None
+        # Asleep, she looks back on her day: after the mind lock is let go,
+        # so the LLM call it takes can neither delay her sleep nor a message.
+        self._look_back_asked = (life_day(now), now)
         self.save()
+
+    def _ask_look_back_at_day_boundary(self, now: datetime) -> None:
+        """A being kept awake (JENBINA_DISABLE_SLEEP=1) looks back on each day
+        once, at the first pass after it ended (04:00)."""
+        yesterday = life_day(day_start(life_day(now)) - timedelta(seconds=1))
+        if self._boundary_day_tried != yesterday:
+            self._boundary_day_tried = yesterday
+            self._look_back_asked = (yesterday, day_start(life_day(now)))
+
+    def _look_back_if_asked(self) -> None:
+        """Summarise a day she was asked to look back on, holding no lock
+        while the LLM answers. Any failure is logged and the day's episodes
+        are carried into the next summary; it never stops her heart."""
+        asked, self._look_back_asked = self._look_back_asked, None
+        if asked is None or not self.hosting:
+            return
+        day, until = asked
+        try:
+            pending = self.autobiography.pending_day(day, until)
+            if pending is None:
+                return
+            summary = look_back(pending, self.llm_json_mode, self.clock())
+        except Exception as err:  # noqa: BLE001 - looking back must never break her life
+            logger.warning("Jenbina could not look back on %s; it will be part of the next summary: %s", day, err)
+            return
+        if summary is None:
+            logger.warning("Jenbina's look back on %s had no usable summary; trying again next time.", day)
+            return
+        with self.lock:
+            if not self.hosting:
+                return
+            try:
+                kept = self.autobiography.keep(summary, owner=self.owner)
+            except Exception as err:  # noqa: BLE001 - nothing was kept: the day is carried over
+                logger.warning("Jenbina could not keep her look back on %s; it will be part of "
+                               "the next summary: %s: %s", day, type(err).__name__, err)
+                return
+            if not kept:
+                return
+            try:
+                self._record(make_day_review(summary), self.clock())
+                narrative = getattr(self.person, "self_narrative", None)
+                if narrative is not None and summary.learned:
+                    narrative.integrate_reflection(summary.learned)
+                self.save()
+            except Exception:  # noqa: BLE001 - the summary itself is kept
+                logger.exception("Jenbina kept her look back on %s but could not finish "
+                                 "recording it.", day)
 
     def _sleep_tick(self, now: datetime) -> None:
         s = self.situation
@@ -550,6 +663,7 @@ class JenbinaHost:
         owned = tuple(getattr(self.world_provider, "skip_needs", ()))
         self.person.update_all_needs(now=now, skip_needs=("sleep",) + owned)
         s.last_sleep_tick_at = now
+        self._note_body(now)
         self.save()
 
     def _wake(self, now: datetime, reason: str) -> None:
@@ -585,13 +699,26 @@ class JenbinaHost:
 
     def _turn(self, user: dict, woken: bool = False) -> ChatTurn:
         return ChatTurn(self.person_key(user), user["id"], woken,
-                        self.situation.last_responses, self.situation.history, self.event_log)
+                        self.situation.last_responses, self.situation.history, self.event_log,
+                        address_name(user))
 
     @contextmanager
-    def chat_turn(self, user: dict) -> Iterator[ChatTurn]:
+    def chat_turn(self, user: dict,
+                  admit: Callable[[], str | None] | None = None) -> Iterator[ChatTurn]:
+        """Her attention for one message, under the mind lock.
+
+        ``admit`` (optional) is asked under the lock, before she is woken or
+        anything of the message is kept: a notice it returns refuses the
+        message with ``ChatRefused``. Two pages sending at once are checked
+        one after the other, so a limit cannot be passed twice.
+        """
         with self.lock:
             if not self.hosting or not self.pulse():
                 raise NotHostingError("Jenbina is not living in this process.")
+            if admit is not None:
+                notice = admit()
+                if notice:
+                    raise ChatRefused(notice)
             now = self.clock()
             self._check_lost_time(now)
             woken = self.situation.phase == ASLEEP
@@ -652,10 +779,14 @@ class JenbinaHost:
                 and beats_today(self.situation, now) < self.config.max_beats_per_day)
 
     def step_once(self) -> str:
+        """Take one moment now. Returns "done", "failed", "asleep" (she was
+        asleep, or her collapsed body fell asleep instead), "daily_cap",
+        "busy" or "not_hosting"."""
         try:
             return self._step_once()
         finally:
             self._leave_world_if_asked()
+            self._look_back_if_asked()
 
     def _step_once(self) -> str:
         with self.lock:
@@ -668,15 +799,23 @@ class JenbinaHost:
             if self.situation.phase == ASLEEP:
                 return "asleep"
             now = self.clock()
+            self._check_lost_time(now)
+            if self.config.sleep_enabled and self.person.maslow_needs.collapsed:
+                # The same rule as the scheduled path: a collapsed body falls
+                # asleep instead of acting, however the moment was asked for.
+                self._fall_asleep(now, "collapsed")
+                return "asleep"
             if beats_today(self.situation, now) >= self.config.max_beats_per_day:
                 return "daily_cap"
-            self._check_lost_time(now)
             return "done" if self._beat(now) else "failed"
 
     def person_key(self, user: dict) -> str:
+        """The account's permanent key (see ``BeingStore.person_key``); a key
+        that already holds any of her data is never given to a new account."""
         user_id = user["id"]
         if user_id not in self._people:
-            self._people[user_id] = self.store.person_key(user_id, user.get("display_name"))
+            self._people[user_id] = self.store.person_key(
+                user_id, user.get("display_name"), taken=lambda key: holds_key(self.person, key))
         return self._people[user_id]
 
     def save(self) -> None:

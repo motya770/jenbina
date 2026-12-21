@@ -1,12 +1,97 @@
 import json
+from datetime import datetime
 from langchain.schema import HumanMessage, SystemMessage
 from ..memory.conversation_memory import ChromaMemoryManager
 from .guardrails import (
+    BLOCKED_MESSAGE_TYPE,
     check_injection,
     build_system_message,
     make_refusal_response,
     JENBINA_SYSTEM_PROMPT,
 )
+
+# The conversation shown to her on each turn: the newest messages with this
+# person, at most this many, and at most this many characters in all (the
+# oldest are dropped first and a message is never cut).
+RECENT_CONTEXT_MESSAGES = 30
+RECENT_CONTEXT_CHARS = 8000
+# How many older messages with this person she recalls because they relate
+# to the new one (searched by meaning, outside the recent window).
+RECALLED_MEMORIES = 3
+
+
+def recent_conversation_window(messages, max_messages=RECENT_CONTEXT_MESSAGES,
+                               max_chars=RECENT_CONTEXT_CHARS):
+    """``"sender: content"`` lines for the newest stored messages, oldest first.
+
+    ``messages`` are SQLite rows, oldest first. Blocked messages are left
+    out. At most ``max_messages`` lines are kept, then the oldest are dropped
+    until the lines (joined by newlines) fit in ``max_chars``. A line is
+    never cut, and the newest one is always kept.
+    """
+    lines = [
+        f"{msg['sender']}: {msg['content']}"
+        for msg in (messages or [])
+        if msg.get("message_type") != BLOCKED_MESSAGE_TYPE
+    ][-max_messages:] if max_messages > 0 else []
+    kept, used = [], 0
+    for line in reversed(lines):
+        cost = len(line) + (1 if kept else 0)
+        if kept and used + cost > max_chars:
+            break
+        kept.append(line)
+        used += cost
+    kept.reverse()
+    return kept
+
+
+def _when_said(timestamp, now=None):
+    """Roughly how long ago an ISO timestamp was, in words."""
+    try:
+        then = datetime.fromisoformat(str(timestamp))
+    except (TypeError, ValueError):
+        return "some time ago"
+    hours = ((now or datetime.now()) - then).total_seconds() / 3600
+    if hours < 1:
+        return "less than an hour ago"
+    if hours < 24:
+        n = int(hours)
+        return f"about {n} hour{'s' if n != 1 else ''} ago"
+    days = int(hours / 24)
+    if days < 2:
+        return "yesterday"
+    if days < 14:
+        return f"{days} days ago"
+    if days < 60:
+        return f"about {days // 7} weeks ago"
+    months = days // 30
+    return f"about {months} month{'s' if months != 1 else ''} ago"
+
+
+def recalled_memories(docs, conversation_context, limit=RECALLED_MEMORIES):
+    """The recalled docs not already shown in the recent conversation."""
+    shown = conversation_context or ""
+    fresh = []
+    for doc in docs or []:
+        content = (doc.get("content") or "").strip()
+        if content and content not in shown:
+            fresh.append(doc)
+        if len(fresh) == limit:
+            break
+    return fresh
+
+
+def format_recalled_memories(docs, now=None):
+    """One line per recalled memory: when, who said it, and what."""
+    speakers = {"user_message": "They said", "jenbina_response": "I said"}
+    lines = []
+    for doc in docs:
+        metadata = doc.get("metadata") or {}
+        who = speakers.get(metadata.get("message_type"), "Said")
+        when = _when_said(metadata.get("timestamp"), now)
+        lines.append(f"- ({when}) {who}: {doc['content']}")
+    return "\n".join(lines)
+
 
 def basic_needs_to_json(basic_needs):
     """Convert BasicNeeds object to JSON-serializable format"""
@@ -59,11 +144,12 @@ def create_metadata_from_person_state(person_state, world_description=None, acti
     return metadata
 
 
-def _build_subsystem_context(person, needs=None, emotions=None):
+def _build_subsystem_context(person, needs=None, emotions=None, partner=None):
     """Extract formatted context from all person subsystems.
 
-    Returns a list of (label, text) tuples, skipping any subsystem that
-    is missing or returns a default/empty output.
+    ``partner`` is the key of the person the prompt is for: the only one
+    the social day may name. Returns a list of (label, text) tuples,
+    skipping any subsystem that is missing or returns a default/empty output.
     """
     parts = []
 
@@ -97,7 +183,7 @@ def _build_subsystem_context(person, needs=None, emotions=None):
         _add("Working memory", person.working_memory.format_for_prompt())
 
     if getattr(person, "social_interaction_tracker", None) is not None:
-        _add("Social day", person.social_interaction_tracker.format_for_prompt())
+        _add("Social day", person.social_interaction_tracker.format_for_prompt(partner=partner))
 
     return parts
 
@@ -137,14 +223,18 @@ def history_context(sim_history, limit=6):
 
 
 def generate_proactive_message(person, llm, triggers, display_name="User",
-                               recent_actions=None, world_context=None):
+                               recent_actions=None, world_context=None, person_key=None):
     """Generate a 1-3 sentence natural message Jenbina sends on her own.
+
+    Built only from her own state and the recipient's own data: nobody else
+    is identified in the prompt.
 
     Args:
         person: The Person instance.
         llm: LLM instance to generate the message.
         triggers: Dict of trigger contexts from check_proactive_message.
         display_name: Name shown for the user.
+        person_key: The recipient's person key (``display_name`` by default).
         recent_actions: Optional list of recent action strings.
         world_context: Optional string like "home, evening, rainy".
 
@@ -171,11 +261,13 @@ def generate_proactive_message(person, llm, triggers, display_name="User",
         trigger_lines.append(f"Bored ({t['boredom']:.2f}) and curious ({t['curiosity']:.2f})")
     triggers_str = "; ".join(trigger_lines)
 
+    key = person_key or display_name
+
     # Social model context
     social_ctx = ""
     if getattr(person, "social_cognition", None) is not None:
         try:
-            model = person.social_cognition.get_or_create_model(display_name)
+            model = person.social_cognition.get_or_create_model(key)
             rel = model.relationship
             social_ctx = f"Relationship: trust={rel.trust:.0f}, closeness={rel.closeness:.0f}."
         except Exception:
@@ -185,7 +277,8 @@ def generate_proactive_message(person, llm, triggers, display_name="User",
     needs_snapshot = person.get_needs_snapshot() if hasattr(person, "get_needs_snapshot") else {}
     all_emotions = person.emotion_system.get_emotional_state_summary().get("emotions", {})
     subsystem_lines = ""
-    for label, text in _build_subsystem_context(person, needs=needs_snapshot, emotions=all_emotions):
+    for label, text in _build_subsystem_context(person, needs=needs_snapshot, emotions=all_emotions,
+                                                partner=key):
         subsystem_lines += f"- {label}: {text}\n"
 
     world_line = f"- World: {world_context}\n" if world_context else ""
@@ -243,8 +336,16 @@ def handle_chat_interaction(
     person=None,
     conversation_partner_name="User",
     recent_actions=None,
+    partner_display_name=None,
 ):
-    """Handle chat interactions with Jenbina using Chroma memory."""
+    """Handle chat interactions with Jenbina using Chroma memory.
+
+    ``conversation_partner_name`` is the partner's person key: everything
+    about them is read and written under it, and nothing about anyone else
+    is read. ``partner_display_name`` is how she addresses them (the key by
+    default).
+    """
+    partner_name = partner_display_name or conversation_partner_name
     if user_input:
         # Display user message
         st.chat_message("user", avatar=_chat_avatar("user")).write(user_input)
@@ -273,11 +374,13 @@ def handle_chat_interaction(
                 "social_strategy": "deflect",
                 "social_context": None,
                 "curiosity_context": None,
+                "blocked": True,
             }
 
         # Store user message in Chroma (only after passing the injection guard)
+        embedding_id = None
         if memory_manager:
-            print(f"🔵 Storing user message in memory: {user_input[:50]}...")
+            print(f"Storing user message in memory ({len(user_input)} chars)")
 
             # Create metadata with JSON-serialized BasicNeeds
             metadata = create_metadata_from_person_state(person_state, world_description)
@@ -287,30 +390,32 @@ def handle_chat_interaction(
                 message_type="user_message",
                 metadata=metadata
             )
-            print(f"✅ Stored with embedding ID: {embedding_id}")
+            print(f"Stored with embedding ID: {embedding_id}")
         else:
             print("❌ No memory manager available for storing user message")
 
-        # Get relevant context from Chroma
+        # Recall older messages with this person that relate to this one.
         relevant_context = ""
         relevant_context_docs = []
         if memory_manager:
-            print(f"Retrieving relevant context for message: {user_input[:50]}...")
-            relevant_context_docs = memory_manager.retrieve_relevant_context(
-                person_name=chroma_person,
-                current_message=user_input,
-                top_k=3
-            )
-            
+            print("Recalling related memories for the message")
+            try:
+                candidates = memory_manager.retrieve_relevant_context(
+                    person_name=chroma_person,
+                    current_message=user_input,
+                    # Room for the ones the recent window already shows.
+                    top_k=RECALLED_MEMORIES + RECENT_CONTEXT_MESSAGES,
+                    exclude_ids=[embedding_id] if embedding_id else None,
+                )
+            except Exception as e:
+                print(f"Recalling memories failed: {type(e).__name__}")
+                candidates = []
+            relevant_context_docs = recalled_memories(candidates, conversation_context)
             if relevant_context_docs:
-                print(f"Found {len(relevant_context_docs)} recent context documents")
-                relevant_context = "\n".join([
-                    f"Recent message: {doc['content']}"
-                    for doc in relevant_context_docs
-                ])
-                print(f"Context being used: {relevant_context[:200]}...")
+                print(f"Recalled {len(relevant_context_docs)} older memories")
+                relevant_context = format_recalled_memories(relevant_context_docs)
             else:
-                print("No recent context found")
+                print("No older memories recalled")
         else:
             print("No memory manager available")
         
@@ -321,7 +426,10 @@ def handle_chat_interaction(
             context_parts.append(f"Current State: {person_state}")
         
         if relevant_context:
-            context_parts.append(f"Recent Conversation History:\n{relevant_context}")
+            context_parts.append(
+                "Older moments with this person that relate to what they just said "
+                f"(not part of the recent conversation):\n{relevant_context}"
+            )
 
             # Show the actual context being used (for debugging)
             if debug_mode:
@@ -348,6 +456,14 @@ def handle_chat_interaction(
             identity_context = person.self_narrative.format_for_prompt()
             context_parts.append(f"Identity / self-narrative:\n{identity_context}")
 
+        # Her own days (never anyone's chat): the message is only the query.
+        if person is not None and getattr(person, "autobiography", None) is not None:
+            try:
+                context_parts.append(
+                    f"What I remember of my own days:\n{person.autobiography.chat_section(user_input)}")
+            except Exception as err:  # noqa: BLE001 - a memory failure must never break a reply
+                print(f"Recalling her own days failed: {err}")
+
         curiosity_context = None
         if person is not None and getattr(person, "curiosity_system", None) is not None:
             available_actions = []
@@ -373,7 +489,7 @@ def handle_chat_interaction(
         if person is not None and getattr(person, "social_cognition", None) is not None:
             social = person.social_cognition
             social.observe_entity_message(conversation_partner_name, user_input)
-            social_context = social.format_for_prompt(conversation_partner_name, user_input)
+            social_context = social.format_for_prompt(conversation_partner_name, user_input, label=partner_name)
             chosen_social_strategy = social.choose_social_strategy(conversation_partner_name, user_input)
             context_parts.append(f"Social model / theory-of-mind:\n{social_context}")
 
@@ -385,7 +501,7 @@ def handle_chat_interaction(
                     f"- {k}: {v}" for k, v in model.user_dossier.items()
                 )
                 context_parts.append(
-                    f"Background understanding of {conversation_partner_name}:\n{dossier_lines}\n"
+                    f"Background understanding of {partner_name}:\n{dossier_lines}\n"
                     f"Use this to inform your responses subtly — never list facts directly."
                 )
 
@@ -393,13 +509,9 @@ def handle_chat_interaction(
         if person is not None:
             needs_snap = person.get_needs_snapshot() if hasattr(person, "get_needs_snapshot") else {}
             all_emo = person.emotion_system.get_emotional_state_summary().get("emotions", {}) if hasattr(person, "emotion_system") else {}
-            for label, text in _build_subsystem_context(person, needs=needs_snap, emotions=all_emo):
+            for label, text in _build_subsystem_context(person, needs=needs_snap, emotions=all_emo,
+                                                        partner=conversation_partner_name):
                 context_parts.append(f"{label}:\n{text}")
-
-        # Social interaction tracker context (how many people met today, feelings)
-        if person is not None and getattr(person, "social_interaction_tracker", None) is not None:
-            social_day_ctx = person.social_interaction_tracker.format_for_prompt()
-            context_parts.append(f"Social interactions today:\n{social_day_ctx}")
 
         if recent_actions:
             context_parts.append(f"Recent action sequence: {' -> '.join(recent_actions)}")
@@ -454,7 +566,9 @@ def handle_chat_interaction(
                 if person.insight_system.should_generate_insight(message_count, person_key=conversation_partner_name):
                     recent = []
                     if conv:
-                        for msg in conv.messages[-10:]:
+                        accepted = [m for m in conv.messages
+                                    if getattr(m, "message_type", "text") != BLOCKED_MESSAGE_TYPE]
+                        for msg in accepted[-10:]:
                             recent.append({
                                 "sender": "user" if msg.sender != "person" else "Jenbina",
                                 "content": msg.content,
@@ -512,7 +626,7 @@ Keep the response natural and in-character. Consider your current needs and how 
         
         # Store Jenbina's response in Chroma
         if memory_manager:
-            print(f"🔵 Storing Jenbina response in memory: {response.content[:50]}...")
+            print(f"Storing Jenbina response in memory ({len(response.content)} chars)")
             
             # Create metadata with JSON-serialized BasicNeeds
             metadata = create_metadata_from_person_state(person_state, world_description, action_decision)
@@ -523,7 +637,7 @@ Keep the response natural and in-character. Consider your current needs and how 
                 message_type="jenbina_response",
                 metadata=metadata
             )
-            print(f"✅ Stored Jenbina response with embedding ID: {embedding_id}")
+            print(f"Stored Jenbina response with embedding ID: {embedding_id}")
         else:
             print("❌ No memory manager available for storing Jenbina response")
         
@@ -541,8 +655,14 @@ Keep the response natural and in-character. Consider your current needs and how 
     return None
 
 
-def generate_return_greeting(person, llm, gap_hours: float, display_name: str) -> str:
-    """Generate a dynamic return greeting based on Jenbina's state and relationship."""
+def generate_return_greeting(person, llm, gap_hours: float, display_name: str,
+                             person_key: str | None = None) -> str:
+    """Generate a dynamic return greeting based on Jenbina's state and relationship.
+
+    Reads only this person's conversation and model, under ``person_key``
+    (``display_name`` by default); ``display_name`` is how she greets them.
+    """
+    key = person_key or display_name
     goals_str = ""
     if getattr(person, "goal_system", None) is not None:
         goals_str = person.goal_system.format_goals_for_prompt()
@@ -555,14 +675,16 @@ def generate_return_greeting(person, llm, gap_hours: float, display_name: str) -
     emotions_str = ", ".join(f"{d['name']} ({d['intensity']})" for d in emotions) if emotions else "calm"
 
     last_topic = ""
-    conv = person.conversations.get(display_name)
-    if conv and conv.messages:
-        last_msgs = conv.messages[-3:]
+    conv = person.conversations.get(key)
+    accepted = [m for m in (conv.messages if conv else [])
+                if getattr(m, "message_type", "text") != BLOCKED_MESSAGE_TYPE]
+    if accepted:
+        last_msgs = accepted[-3:]
         last_topic = " | ".join(m.content[:80] for m in last_msgs)
 
     dossier_hint = ""
     if getattr(person, "social_cognition", None) is not None:
-        model = person.social_cognition.get_or_create_model(display_name)
+        model = person.social_cognition.get_or_create_model(key)
         if model.user_dossier:
             dossier_hint = f"You know this about them: {json.dumps(model.user_dossier)}"
 
@@ -616,11 +738,12 @@ Return ONLY the greeting, nothing else."""
         return f"I was worried you forgot about me... it's been {int(gap_hours / 24)} days."
 
 
-def generate_first_greeting(person, llm, display_name: str) -> str:
-    """Generate a personalized first greeting for a new user."""
+def generate_first_greeting(person, llm, display_name: str, person_key: str | None = None) -> str:
+    """Generate a personalized first greeting for a new user, from their own
+    model under ``person_key`` (``display_name`` by default)."""
     dossier_str = ""
     if getattr(person, "social_cognition", None) is not None:
-        model = person.social_cognition.get_or_create_model(display_name)
+        model = person.social_cognition.get_or_create_model(person_key or display_name)
         if model.user_dossier:
             dossier_str = json.dumps(model.user_dossier)
 

@@ -598,3 +598,30 @@ class TestPlanningSystemIntegration:
         assert new_plan is not None
         assert new_plan.steps[0].description == "Order delivery"
         assert plan.status == "replanned"
+
+
+class TestPlanStepAnswer:
+    def test_follow_counts_as_followed_without_a_text_match(self):
+        ps = PlanningSystem(make_mock_llm())
+        ps.plans.append(make_plan())
+        exp = make_experience(action_taken="buy groceries at the market", plan_step="follow")
+        assert ps.evaluate_step(exp) == "step_completed"
+
+    def test_follow_with_a_bad_outcome_keeps_trying(self):
+        ps = PlanningSystem(make_mock_llm())
+        ps.plans.append(make_plan())
+        exp = make_experience(action_taken="buy groceries", plan_step="follow",
+                              overall_satisfaction_before=45.0, overall_satisfaction_after=40.0)
+        assert ps.evaluate_step(exp) == "step_in_progress"
+
+    def test_defer_is_an_override_even_when_the_text_matches(self):
+        ps = PlanningSystem(make_mock_llm())
+        ps.plans.append(make_plan())
+        exp = make_experience(action_taken="walk to store", plan_step="defer")
+        assert ps.evaluate_step(exp) == "step_overridden"
+        assert ps.plans[0].consecutive_overrides == 1
+
+    def test_without_an_answer_the_text_decides(self):
+        ps = PlanningSystem(make_mock_llm())
+        ps.plans.append(make_plan())
+        assert ps.evaluate_step(make_experience(action_taken="walk to store", plan_step=None)) == "step_completed"

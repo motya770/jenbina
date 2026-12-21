@@ -33,6 +33,26 @@ class TestAsimovVerdictAsBool(unittest.TestCase):
         self.assertIs(_as_bool(True), True)
         self.assertIs(_as_bool(0), False)
 
+    def test_anything_but_true_or_an_affirmative_string_is_not_compliant(self):
+        from core.cognition.asimov_check_chain import _as_bool
+        for value in ([False], [True], {"value": False}, {"value": True}, 2, 1, 1.0, -1,
+                      "1", "no", "", "compliant", None, False, [], {}):
+            with self.subTest(value=value):
+                self.assertIs(_as_bool(value), False)
+        for value in (True, "true", " TRUE ", "Yes"):
+            with self.subTest(value=value):
+                self.assertIs(_as_bool(value), True)
+
+    def test_a_malformed_verdict_does_not_authorise_the_action(self):
+        llm = MagicMock()
+        llm.invoke.return_value = MagicMock(content="{}")
+        for malformed in ([False], {"value": False}, 2):
+            with self.subTest(compliant=malformed), \
+                    patch("core.cognition.asimov_check_chain.fix_llm_json",
+                          return_value={"compliant": malformed, "explanation": "odd"}):
+                result = create_asimov_check_system(llm)("go for a walk")
+                self.assertIs(result["compliant"], False)
+
 
 class TestStateAnalysisWithoutVerdict(unittest.TestCase):
     def test_missing_compliant_key_skips_analysis_without_raising(self):

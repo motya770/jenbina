@@ -22,14 +22,12 @@ The start command binds Streamlit to Railway's `$PORT` in headless mode:
 streamlit run core/app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
 ```
 
-> **`railway.toml` stops being read on 2026-12-01.** Railway has deprecated
-> config-as-code files in favour of
-> [Infrastructure as Code](https://docs.railway.com/infrastructure-as-code). The
-> replacement is already in the repo as `.railway/railway.ts`, but it is **not
-> applied yet**: until the cutover below, the service still reads `railway.toml`.
-> If the cutover is skipped, the service falls back after the deadline to the start
-> command stored on it and keeps starting, without the health check, the headless
-> flag or the restart policy.
+> **Railway stopped reading `railway.toml` on 2026-12-01.** Config-as-code files are
+> replaced by [Infrastructure as Code](https://docs.railway.com/infrastructure-as-code),
+> here `.railway/railway.ts`. `railway.toml` is kept only as a record of the intended
+> settings. Until `.railway/railway.ts` has been applied (see below), the service runs
+> on the settings stored on it: it starts, but without the health check, the headless
+> flag or the restart policy. `railway config plan` shows whether an apply is pending.
 
 ## Railway configuration (`.railway/railway.ts`)
 
@@ -56,13 +54,16 @@ Rules for editing it:
 - The file exports `partial = "jenbina"`, so it manages this service alone and leaves
   `t500` in the same project untouched.
 
-One-time cutover, once the workspace has an active plan (it redeploys the service):
+Applying it, once the workspace has an active plan:
 
 ```bash
-railway config migrate cutover     # stop reading railway.toml; saves a snapshot (undo: railway config migrate undo)
+railway login                      # the CLI session expires; sign in again first
 railway config plan --verbose      # expect one change: health check, timeout, start command
 railway config apply
 ```
+
+`railway config migrate cutover` is not needed: this service never had a config file
+path set, and the command reports nothing to do.
 
 After that, delete `railway.toml` and change settings by editing the file and running
 plan and apply. Railway does not read `.railway/` during deploys.
@@ -144,6 +145,10 @@ Google shows `redirect_uri_mismatch`, or the app reports `invalid_grant`. Finish
 | `REDIRECT_URI` | yes | The app's public URL, no trailing slash |
 | `JENBINA_DATA_DIR` | yes | The volume mount path, `/jenbina` on the current service |
 | `OPENAI_CHAT_MODEL` | no | Defaults to `openai-advanced` (`core/ui/shared_init.py`) |
+| `JENBINA_COOKIE_KEY` | recommended | Secret that signs the login cookie: a random string of at least 32 characters. Unset, each start makes its own key, so every deploy or restart signs everyone out. Set it yourself; never commit it. |
+| `JENBINA_ALLOWED_EMAILS` | recommended | Comma-separated Google accounts that may sign in. Empty means anyone with a Google account can sign in and spend your OpenAI credit. |
+| `JENBINA_MAX_MESSAGES_PER_USER_PER_DAY`, `JENBINA_MAX_MESSAGE_CHARS` | no | Per-account daily message cap (default 200; 0 is unlimited) and longest message (default 4000) |
+| `JENBINA_FAST_MODEL`, `JENBINA_ADVANCED_MODEL` | no | Model names; set one when OpenAI retires the default |
 | `SERPAPI_API_KEY` | no | Web search for the user dossier |
 | `SERPER_API_KEY` | no | Set on the current service but read by no code; safe to delete |
 | `FIREBASE_*` | no | Set on the current service; the login page uses Google OAuth, not Firebase |

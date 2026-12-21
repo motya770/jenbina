@@ -126,6 +126,15 @@ class TestAwake(unittest.TestCase):
         situation.last_chat_at = NOON - timedelta(minutes=3)
         self.assertEqual(decide(situation, NOON, CFG), Step(FALL_ASLEEP, "exhausted"))
 
+    def test_collapse_puts_her_to_sleep_at_any_hour_unless_sleep_is_disabled(self):
+        situation = awake(last_beat_at=NOON - timedelta(minutes=1))
+        self.assertEqual(decide(situation, NOON, CFG), Step(WAIT, "interval"))
+        self.assertEqual(decide(situation, NOON, CFG, collapsed=True), Step(FALL_ASLEEP, "collapsed"))
+        disabled = RhythmConfig(sleep_enabled=False)
+        self.assertEqual(decide(situation, NOON, disabled, collapsed=True), Step(WAIT, "interval"))
+        situation.last_chat_at = NOON - timedelta(minutes=1)
+        self.assertEqual(decide(situation, NOON, CFG, collapsed=True), Step(WAIT, "attention"))
+
     def test_clock_moving_backwards_neither_crashes_nor_beats(self):
         future = NOON + timedelta(hours=1)
         for values in (

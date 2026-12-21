@@ -7,6 +7,10 @@ All detection is regex-based (no extra API calls). Two tiers:
 
 import re
 
+# The message_type of a user message the guard blocked. It is kept so the user
+# still sees what they wrote, but it is never fed back into a later prompt.
+BLOCKED_MESSAGE_TYPE = "blocked_message"
+
 # ---------------------------------------------------------------------------
 # System prompt – the core identity anchor
 # ---------------------------------------------------------------------------

@@ -5,11 +5,17 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.heartbeat.host import NotHostingError
+from core.heartbeat.host import ChatRefused, NotHostingError
 from core.ui.shared_init import require_auth, init_llm, get_host
 from core.ui.admin import is_admin
 from core.ui.pixel_theme import inject_pixel_css
-from core.ui.chat import ensure_greeting, handle_user_input, update_system_stage
+from core.ui.chat import (
+    CHAT_NOTICE_KEY,
+    chat_refusal,
+    ensure_greeting,
+    handle_user_input,
+    update_system_stage,
+)
 from core.ui.live import REFRESH_SECONDS, draw_guarded
 from core.ui.rail import render_heartbeat_card, render_mind_card, render_status_rail
 from core.ui.simulation import _get_image_path
@@ -74,11 +80,15 @@ def main():
     ensure_greeting(host, user, llm)
 
     st.title("Jenbina")
-    with st.sidebar:
-        st.session_state.debug_mode = st.checkbox(
-            "🔧 Debug Mode", value=True,
-            help="Show debug controls on the Environment page",
-        )
+    if is_admin():
+        with st.sidebar:
+            st.session_state.debug_mode = st.checkbox(
+                "🔧 Debug Mode", value=True,
+                help="Show debug controls on the Environment page",
+            )
+    else:
+        # Debug controls reveal shared internals and can clear shared memory.
+        st.session_state.debug_mode = False
 
     left, rail_col = st.columns(COLUMN_RATIO, gap="medium")
 
@@ -114,6 +124,10 @@ def main():
 
         live_timeline()
         live = st.container()
+        notice = st.session_state.pop(CHAT_NOTICE_KEY, None)
+        if notice:
+            with live:
+                st.warning(notice)
         user_input = st.chat_input("Talk to Jenbina...")
 
     with rail_col:
@@ -146,6 +160,13 @@ def main():
         live_rail()
 
     if user_input:
+        # Too long, or past today's limit: refused before the mind lock and
+        # before any LLM call. The notice is shown after the rerun.
+        notice = chat_refusal(user_input)
+        if notice:
+            st.session_state[CHAT_NOTICE_KEY] = notice
+            st.rerun()
+            return
         waiting = None
         if host.status().busy:
             # She is in the middle of a moment. The turn below gets her as soon
@@ -156,11 +177,19 @@ def main():
                 waiting = st.empty()
                 waiting.info("Jenbina is in the middle of something and is turning to you.")
         try:
-            with host.chat_turn(user) as turn:
+            # Checked again under the mind lock, before the message is kept:
+            # another page may have used the last message of the day meanwhile.
+            with host.chat_turn(user, admit=lambda: chat_refusal(user_input)) as turn:
                 if waiting is not None:
                     waiting.empty()
                 with live:
                     handle_user_input(host.person, llm, memory_manager, False, user_input, turn)
+        except ChatRefused as refused:
+            if waiting is not None:
+                waiting.empty()
+            st.session_state[CHAT_NOTICE_KEY] = refused.notice
+            st.rerun()
+            return
         except NotHostingError:
             with live:
                 st.info("Jenbina has moved to another process, so your message did not reach her. "

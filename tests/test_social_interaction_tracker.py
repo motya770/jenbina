@@ -118,24 +118,24 @@ class TestSocialInteractionTracker(unittest.TestCase):
 
     def test_describe_day_one_person(self):
         self.tracker.record_chat("Alice", emotional_tone="warm")
-        result = self.tracker.describe_day()
-        self.assertIn("1 person", result)
-        self.assertIn("Alice", result)
+        result = self.tracker.describe_day(partner="Alice")
+        self.assertEqual(result, "Today I met 1 person: you. I had a brief exchange with you — it felt warm.")
+        self.assertNotIn("Alice", self.tracker.describe_day())
 
-    def test_describe_day_multiple_people(self):
+    def test_describe_day_names_nobody_but_the_partner(self):
         self.tracker.record_chat("Alice", emotional_tone="neutral")
         self.tracker.record_chat("Bob", emotional_tone="tense")
         self.tracker.record_chat("Charlie", emotional_tone="neutral")
-        result = self.tracker.describe_day()
-        self.assertIn("3 people", result)
-        self.assertIn("Alice", result)
-        self.assertIn("Bob", result)
-        self.assertIn("Charlie", result)
+        result = self.tracker.describe_day(partner="Alice")
+        self.assertIn("3 people: you and 2 others", result)
+        for name in ("Alice", "Bob", "Charlie", "tense"):
+            self.assertNotIn(name, result)
+        self.assertEqual(self.tracker.describe_day(), "Today I met 3 people.")
 
     def test_describe_day_long_conversation(self):
         for i in range(5):
             self.tracker.record_chat("Alice")
-        result = self.tracker.describe_day()
+        result = self.tracker.describe_day(partner="Alice")
         self.assertIn("long conversation", result)
 
     def test_format_for_prompt_empty(self):
@@ -144,20 +144,33 @@ class TestSocialInteractionTracker(unittest.TestCase):
 
     def test_format_for_prompt_with_interactions(self):
         self.tracker.record_chat("Alice", emotional_tone="warm")
-        self.tracker.record_chat("Bob")
-        result = self.tracker.format_for_prompt()
-        self.assertIn("met 2 people", result)
-        self.assertIn("Alice", result)
-        self.assertIn("Bob", result)
+        self.tracker.record_chat("Bob", emotional_tone="tense")
+        self.assertEqual(self.tracker.format_for_prompt(partner="Bob"),
+                         "Social interactions today: met 2 people (you and 1 other person). "
+                         "With you it has felt tense.")
+        self.assertEqual(self.tracker.format_for_prompt(partner="Carol"),
+                         "Social interactions today: met 2 people, not counting you.")
+        for partner in ("Bob", "Carol", None):
+            self.assertNotIn("Alice", self.tracker.format_for_prompt(partner=partner))
+        # Alice's tone is part of her conversation: never in Bob's prompt.
+        self.assertNotIn("warm", self.tracker.format_for_prompt(partner="Bob"))
 
     def test_get_stats(self):
-        self.tracker.record_chat("Alice")
+        self.tracker.record_chat("Alice", emotional_tone="warm")
         self.tracker.record_chat("Bob")
         stats = self.tracker.get_stats()
-        self.assertEqual(stats["total_interactions"], 2)
-        self.assertEqual(stats["people_met_today"], 2)
-        self.assertEqual(len(stats["unique_people_today"]), 2)
-        self.assertEqual(len(stats["recent_interactions"]), 2)
+        self.assertEqual(stats, {"total_interactions": 2, "people_met_today": 2})
+        bob = self.tracker.get_stats(partner="Bob")
+        self.assertEqual(len(bob["with_you"]), 1)
+        self.assertNotIn("Alice", str(bob))
+        self.assertNotIn("warm", str(bob))
+        full = self.tracker.get_full_stats()
+        self.assertEqual(len(full["unique_people_today"]), 2)
+        self.assertEqual(len(full["recent_interactions"]), 2)
+
+    def test_automatic_feelings_name_nobody(self):
+        self.assertNotIn("Alice", self.tracker.record_chat("Alice", "warm").sentiment)
+        self.assertNotIn("Alice", self.tracker.record_chat("Alice", "tense").sentiment)
 
     def test_serialization_round_trip(self):
         self.tracker.record_chat("Alice", emotional_tone="warm")
@@ -224,9 +237,10 @@ class TestPersonSocialInteractionTracker(unittest.TestCase):
         person = Person("Jenbina")
         person.init_social_interaction_tracker()
         person.social_interaction_tracker.record_chat("Alice", emotional_tone="warm")
+        self.assertIn("with you", person.describe_day(partner="Alice"))
         result = person.describe_day()
         self.assertIn("1 person", result)
-        self.assertIn("Alice", result)
+        self.assertNotIn("Alice", result)
 
     def test_person_serialize_with_tracker(self):
         person = Person("Jenbina")
@@ -258,14 +272,13 @@ class TestPersonSocialInteractionTracker(unittest.TestCase):
 
 
 class TestPromptWithoutNames(unittest.TestCase):
-    def test_names_can_be_left_out(self):
+    def test_without_a_partner_nobody_is_named(self):
         from core.social.social_interaction_tracker import SocialInteractionTracker
         tracker = SocialInteractionTracker()
         tracker.record_chat("Ann", "warm")
         tracker.record_chat("Bob", "warm")
-        self.assertIn("(Ann, Bob)", tracker.format_for_prompt())
-        nameless = tracker.format_for_prompt(names=False)
-        self.assertEqual(nameless, "Social interactions today: met 2 people. Overall tone: warm.")
+        self.assertEqual(tracker.format_for_prompt(),
+                         "Social interactions today: met 2 people. Overall tone: warm.")
 
 
 if __name__ == "__main__":

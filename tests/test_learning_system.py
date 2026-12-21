@@ -783,3 +783,69 @@ class TestLearningSystemIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDecisionFields(unittest.TestCase):
+    """The decision's goal_ids, plan_step and lesson_ids on the experience."""
+
+    def test_lessons_have_ids_that_survive_saving(self):
+        lesson = Lesson("d", "action_outcome", "c", "eat")
+        self.assertTrue(lesson.id.startswith("l-"))
+        self.assertEqual(Lesson.from_dict(lesson.to_dict()).id, lesson.id)
+        old = lesson.to_dict()
+        del old["id"]
+        system = LearningSystem.from_dict({"lessons": [old, dict(old)]}, make_mock_llm())
+        ids = [l.id for l in system.lessons]
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_ids_are_shown_only_when_asked(self):
+        system = LearningSystem(make_mock_llm())
+        lesson = Lesson("Eating helps", "action_outcome", "hungry", "eat")
+        system.lessons.append(lesson)
+        self.assertIn(f"[{lesson.id}]", system.format_lessons_for_prompt(with_ids=True))
+        self.assertNotIn(lesson.id, system.format_lessons_for_prompt())
+
+    def test_fields_are_recorded_cleaned_and_serialised(self):
+        system = LearningSystem(make_mock_llm())
+        exp = system.record_experience(**make_experience(), goal_ids=["g-1", " g-2 "], plan_step=" Follow ",
+                                       lesson_ids=[])
+        self.assertEqual((exp.goal_ids, exp.plan_step, exp.lesson_ids), (["g-1", "g-2"], "follow", []))
+        self.assertEqual(Experience.from_dict(exp.to_dict()).goal_ids, ["g-1", "g-2"])
+        garbled = system.record_experience(**make_experience(), goal_ids="g-1", plan_step="maybe",
+                                           lesson_ids=[None, {}])
+        self.assertEqual((garbled.goal_ids, garbled.plan_step, garbled.lesson_ids), (None, None, None))
+
+    def test_an_old_saved_experience_loads(self):
+        data = Experience(**{k: v for k, v in make_experience().items()
+                             if k not in ("overall_satisfaction_before", "overall_satisfaction_after")},
+                          needs_delta={}, emotions_delta={}).to_dict()
+        for key in ("goal_ids", "plan_step", "lesson_ids"):
+            del data[key]
+        exp = Experience.from_dict(data)
+        self.assertEqual((exp.goal_ids, exp.plan_step, exp.lesson_ids), (None, None, None))
+
+    def test_named_lessons_are_the_ones_judged(self):
+        system = LearningSystem(make_mock_llm())
+        named = Lesson("Tea calms me", "action_outcome", "c", "drink tea")
+        by_text = Lesson("Eating helps", "action_outcome", "c", "eat food")
+        system.lessons += [named, by_text]
+        system.reinforce_or_contradict_lessons(Experience(
+            **{**make_experience(action="eat food"), "needs_delta": {}, "emotions_delta": {}},
+            lesson_ids=[named.id]))
+        self.assertEqual((named.times_confirmed, by_text.times_confirmed), (1, 0))
+        system.reinforce_or_contradict_lessons(Experience(
+            **{**make_experience(action="eat food", satisfaction_after=40.0), "needs_delta": {}, "emotions_delta": {}},
+            lesson_ids=[named.id]))
+        self.assertEqual(named.times_contradicted, 1)
+
+    def test_no_or_unknown_ids_fall_back_to_the_text(self):
+        system = LearningSystem(make_mock_llm())
+        lesson = Lesson("Eating helps", "action_outcome", "c", "eat food")
+        system.lessons.append(lesson)
+        for ids in (None, ["l-nope00"]):
+            system.reinforce_or_contradict_lessons(Experience(
+                **{**make_experience(action="eat food"), "needs_delta": {}, "emotions_delta": {}}, lesson_ids=ids))
+        self.assertEqual(lesson.times_confirmed, 2)
+        system.reinforce_or_contradict_lessons(Experience(
+            **{**make_experience(action="eat food"), "needs_delta": {}, "emotions_delta": {}}, lesson_ids=[]))
+        self.assertEqual(lesson.times_confirmed, 2)

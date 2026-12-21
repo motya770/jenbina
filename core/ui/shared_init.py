@@ -21,6 +21,11 @@ from core.environment.minecraft import world_from_env
 from core.auth.user_db import UserDatabase
 from core.ui.auth_page import render_auth_page, render_user_header
 
+SKIP_AUTH_WARNING = (
+    "Sign-in is off (JENBINA_SKIP_AUTH=1): every visitor is the same test user "
+    "and sees the same conversation. Never use this on a deployed instance."
+)
+
 
 def init_llm():
     """Initialize the chat LLM and the JSON-mode LLM for cognition."""
@@ -100,9 +105,9 @@ def init_session_state():
                                     model = host.person.social_cognition.get_or_create_model(person_key)
                                     model.user_dossier = dossier
                                     host.save()
-                            print(f"User research complete for {display_name}")
+                            print("User research complete")
                     except Exception as e:
-                        print(f"Background user research failed: {e}")
+                        print(f"Background user research failed: {type(e).__name__}")
 
                 threading.Thread(target=_run_research, daemon=True).start()
 
@@ -120,6 +125,7 @@ def require_auth():
     Set env var JENBINA_SKIP_AUTH=1 to bypass Google SSO (for E2E tests).
     """
     if os.environ.get("JENBINA_SKIP_AUTH") == "1":
+        st.warning(SKIP_AUTH_WARNING, icon="⚠️")
         if "authenticated" not in st.session_state:
             user_db = UserDatabase()
             st.session_state.user_db = user_db

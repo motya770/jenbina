@@ -1,13 +1,53 @@
 """Login / signup UI for Jenbina (Streamlit) — Google SSO only."""
 
+import logging
 import os
+import secrets
 import tempfile
+import threading
 
 import streamlit as st
 from streamlit_google_auth import Authenticate
 from oauthlib.oauth2.rfc6749.errors import InvalidGrantError
 
 from core.auth.user_db import UserDatabase
+from core.interaction.usage_limits import email_allowed
+
+logger = logging.getLogger(__name__)
+
+COOKIE_NAME = "jenbina_auth"
+COOKIE_KEY_MIN_LENGTH = 32
+LOGOUT_PENDING_KEY = "_jenbina_logout_pending"
+NOT_ALLOWED_MESSAGE = (
+    "This Jenbina is invite-only, and **{email}** is not on the list of accounts "
+    "that may sign in. Sign in with another Google account, or ask the owner to add yours."
+)
+
+_process_cookie_key: str | None = None
+_process_cookie_key_lock = threading.Lock()
+
+
+def get_cookie_key() -> str:
+    """The key that signs the login cookie.
+
+    ``JENBINA_COOKIE_KEY`` when it is set and at least 32 characters long.
+    Otherwise a random key made once for this process (with one warning):
+    sign-ins then stop working at the next restart, but nobody can forge a
+    cookie from a key published in the repository.
+    """
+    global _process_cookie_key
+    key = os.environ.get("JENBINA_COOKIE_KEY", "")
+    if len(key) >= COOKIE_KEY_MIN_LENGTH:
+        return key
+    with _process_cookie_key_lock:
+        if _process_cookie_key is None:
+            _process_cookie_key = secrets.token_urlsafe(48)
+            logger.warning(
+                "JENBINA_COOKIE_KEY is unset or shorter than %d characters: using a random "
+                "key for this process. Sign-ins will not survive a restart until "
+                "JENBINA_COOKIE_KEY is set.", COOKIE_KEY_MIN_LENGTH,
+            )
+        return _process_cookie_key
 
 
 def _get_credentials_path() -> str:
@@ -70,10 +110,15 @@ def render_auth_page():
 
     authenticator = Authenticate(
         secret_credentials_path=_get_credentials_path(),
-        cookie_name="jenbina_auth",
-        cookie_key="jenbina_secret_key",
+        cookie_name=COOKIE_NAME,
+        cookie_key=get_cookie_key(),
         redirect_uri=_get_redirect_uri(),
     )
+    if st.session_state.pop(LOGOUT_PENDING_KEY, False):
+        # Delete the login cookie in this run, which renders the sign-in
+        # button and does not rerun, so the browser receives the deletion.
+        # The library also ignores the cookie for the rest of this session.
+        authenticator.logout()
     try:
         authenticator.check_authentification()
     except InvalidGrantError:
@@ -92,6 +137,15 @@ def render_auth_page():
         email = user_info.get("email", "")
         name = user_info.get("name", email)
         photo = user_info.get("picture", "")
+
+        if not email_allowed(email):
+            # Forget this account in the browser too, so another one can sign in.
+            authenticator.logout()
+            for key in ("user_info", "oauth_id"):
+                st.session_state.pop(key, None)
+            st.error(NOT_ALLOWED_MESSAGE.format(email=email or "this account"))
+            authenticator.login()
+            return False
 
         user_db = _get_user_db()
         user = user_db.create_or_update_user(
@@ -118,13 +172,15 @@ def render_user_header(user: dict):
             st.write(f"**{name}**")
         with col2:
             if st.button("Logout"):
-                for key in [
-                    "authenticated",
-                    "current_user",
-                    "firebase_token",
-                    "person",
-                    "connected",
-                    "user_info",
-                ]:
-                    st.session_state.pop(key, None)
-                st.rerun()
+                log_out()
+
+
+def log_out() -> None:
+    """Forget this session's sign-in and have the next run delete the cookie.
+
+    Clearing the session alone is not enough: the 30-day cookie would sign the
+    visitor straight back in on the rerun.
+    """
+    st.session_state.clear()
+    st.session_state[LOGOUT_PENDING_KEY] = True
+    st.rerun()

@@ -13,8 +13,14 @@ from core.interaction.chat_handler import (
     handle_chat_interaction,
     generate_return_greeting,
     generate_first_greeting,
+    RECALLED_MEMORIES,
+    RECENT_CONTEXT_CHARS,
+    RECENT_CONTEXT_MESSAGES,
+    format_recalled_memories,
+    recalled_memories,
+    recent_conversation_window,
 )
-from core.interaction.guardrails import JENBINA_SYSTEM_PROMPT
+from core.interaction.guardrails import BLOCKED_MESSAGE_TYPE, JENBINA_SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +564,126 @@ class TestHandleChatInteraction(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # generate_return_greeting
 # ---------------------------------------------------------------------------
+
+class TestRecentConversationWindow(unittest.TestCase):
+    def _rows(self, n, size=10):
+        return [{"sender": "Bob", "content": f"{i:03d}" + "x" * (size - 3),
+                 "message_type": "user_message"} for i in range(n)]
+
+    def test_keeps_only_the_newest_messages(self):
+        lines = recent_conversation_window(self._rows(RECENT_CONTEXT_MESSAGES + 10))
+        self.assertEqual(len(lines), RECENT_CONTEXT_MESSAGES)
+        self.assertTrue(lines[-1].startswith(f"Bob: {RECENT_CONTEXT_MESSAGES + 9:03d}"))
+        self.assertTrue(lines[0].startswith("Bob: 010"))
+
+    def test_drops_the_oldest_to_fit_the_budget_without_cutting(self):
+        rows = self._rows(10, size=100)
+        lines = recent_conversation_window(rows, max_messages=30, max_chars=350)
+        self.assertLessEqual(len("\n".join(lines)), 350)
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertEqual(len(line), len("Bob: ") + 100)
+        self.assertTrue(lines[-1].startswith("Bob: 009"))
+
+    def test_the_newest_message_is_kept_even_when_alone_too_long(self):
+        rows = self._rows(3, size=500)
+        self.assertEqual(len(recent_conversation_window(rows, max_chars=100)), 1)
+
+    def test_default_budget_bounds_a_long_relationship(self):
+        rows = self._rows(1000, size=1000)
+        text = "\n".join(recent_conversation_window(rows))
+        self.assertLessEqual(len(text), RECENT_CONTEXT_CHARS)
+
+    def test_blocked_messages_are_left_out(self):
+        rows = [{"sender": "Bob", "content": "attack", "message_type": BLOCKED_MESSAGE_TYPE},
+                {"sender": "Jenbina", "content": "Hmm", "message_type": "jenbina_response"}]
+        self.assertEqual(recent_conversation_window(rows), ["Jenbina: Hmm"])
+
+
+class TestRecalledMemories(unittest.TestCase):
+    def _doc(self, content, message_type="user_message", timestamp="2026-01-01T12:00:00"):
+        return {"content": content, "relevance_score": 0.5,
+                "metadata": {"message_type": message_type, "timestamp": timestamp}}
+
+    def test_drops_what_the_recent_window_already_shows(self):
+        docs = [self._doc("we talked about kites"), self._doc("my dog is called Rex")]
+        fresh = recalled_memories(docs, "Bob: we talked about kites\nJenbina: nice")
+        self.assertEqual([d["content"] for d in fresh], ["my dog is called Rex"])
+
+    def test_keeps_at_most_the_limit(self):
+        docs = [self._doc(f"memory {i}") for i in range(10)]
+        self.assertEqual(len(recalled_memories(docs, "")), RECALLED_MEMORIES)
+
+    def test_labels_who_said_it_and_roughly_when(self):
+        now = datetime(2026, 1, 11, 12, 0, 0)
+        text = format_recalled_memories([
+            self._doc("my dog is called Rex", "user_message", "2026-01-01T12:00:00"),
+            self._doc("I love dogs", "jenbina_response", "2026-01-11T09:00:00"),
+            self._doc("odd", "user_message", "not a time"),
+        ], now=now)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "- (10 days ago) They said: my dog is called Rex")
+        self.assertEqual(lines[1], "- (about 3 hours ago) I said: I love dogs")
+        self.assertEqual(lines[2], "- (some time ago) They said: odd")
+
+
+class TestChatRecall(unittest.TestCase):
+    def _memory(self, docs):
+        memory = MagicMock()
+        memory.store_conversation.return_value = "this-turn"
+        memory.retrieve_relevant_context.return_value = docs
+        return memory
+
+    def _prompt(self, llm):
+        return "\n".join(m.content for m in llm.invoke.call_args.args[0])
+
+    def test_recall_excludes_this_turn_and_skips_the_recent_window(self):
+        llm = _make_mock_llm("ok")
+        memory = self._memory([
+            {"content": "Hi again!", "relevance_score": 0.9,
+             "metadata": {"message_type": "user_message", "timestamp": "2026-01-01T00:00:00"}},
+            {"content": "OLDER-MEMORY", "relevance_score": 0.5,
+             "metadata": {"message_type": "user_message", "timestamp": "2026-01-01T00:00:00"}},
+        ])
+        result = handle_chat_interaction(
+            st=_make_mock_st(), llm=llm, needs_response="ok",
+            world_description="{}", action_decision="idle",
+            user_input="Hi again!", memory_manager=memory, user_id=7,
+            conversation_context="Bob: Hi again!",
+        )
+        kwargs = memory.retrieve_relevant_context.call_args.kwargs
+        self.assertEqual(kwargs["person_name"], "user_7")
+        self.assertEqual(kwargs["exclude_ids"], ["this-turn"])
+        self.assertEqual(result["semantic_docs_count"], 1)
+        prompt = self._prompt(llm)
+        self.assertIn("OLDER-MEMORY", prompt)
+        self.assertEqual(prompt.count("Hi again!"), 2)  # the request and the window only
+
+    def test_chat_goes_on_when_recall_fails(self):
+        llm = _make_mock_llm("still here")
+        memory = self._memory([])
+        memory.retrieve_relevant_context.side_effect = RuntimeError("store gone")
+        result = handle_chat_interaction(
+            st=_make_mock_st(), llm=llm, needs_response="ok",
+            world_description="{}", action_decision="idle",
+            user_input="Hello", memory_manager=memory,
+        )
+        self.assertEqual(result["assistant_response"], "still here")
+        self.assertEqual(result["semantic_docs_count"], 0)
+
+    def test_chat_goes_on_with_an_unavailable_store(self):
+        from core.memory.conversation_memory import ChromaMemoryManager
+        manager = ChromaMemoryManager.__new__(ChromaMemoryManager)
+        manager.collection = None
+        manager.embeddings = MagicMock()
+        result = handle_chat_interaction(
+            st=_make_mock_st(), llm=_make_mock_llm("fine"), needs_response="ok",
+            world_description="{}", action_decision="idle",
+            user_input="Hello", memory_manager=manager, user_id=1,
+        )
+        self.assertEqual(result["assistant_response"], "fine")
+        manager.embeddings.embed_query.assert_not_called()
+
 
 class TestGenerateReturnGreeting(unittest.TestCase):
 

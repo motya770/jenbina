@@ -45,11 +45,9 @@ def build_env(module):
     }
     patches = patch.multiple(
         module,
-        create_basic_needs_chain=lambda llm, needs: {"action": "rest", "reasoning": "r"},
-        create_world_description_system=lambda llm: (lambda person, world, recent_actions="": WORLD_JSON),
+        create_world_description_system=lambda llm: (lambda person, world, recent_actions="", **k: WORLD_JSON),
         create_meta_cognitive_action_chain=lambda **k: dict(ACTION),
         create_asimov_check_system=lambda llm: (lambda resp: {"compliant": True}),
-        create_state_analysis_system=lambda llm, **k: {"ok": True},
         analyze_emotion_impact=lambda **k: {"joy": 8},
     )
     return person, meta, patches
@@ -84,9 +82,9 @@ def _plan_fixture(person):
     old = Plan("old goal", 0, [PlanStep("done step", "", "", status="completed")], status="completed")
     new = Plan("new goal", 1, [PlanStep("call a friend", "", "", status="active")], status="active")
     person.planning_system.plans = [old, new]
-    person.goal_system.goals = [Goal("old goal", "short_term", [], []), Goal("new goal", "short_term", [], [])]
+    person.goal_system.goals = [Goal("old goal", "short_term", [], []), Goal("new goal", "long_term", [], [])]
 
-    def finish_step(experience):
+    def finish_step(experience, evidence=None):
         new.steps[0].status = "completed"
         new.status = "completed"
         return "step_completed"
@@ -176,7 +174,46 @@ class TestActionKeywordMatch(unittest.TestCase):
                 patch("core.simulation_runner.get_llm", return_value=MagicMock()), \
                 patch("core.simulation_runner.match_action_key", return_value="sleep"):
             hr.run_single_iteration_headless(person, MagicMock(), meta, 0, context)
-        self.assertGreater(person.maslow_needs.needs["sleep"].satisfaction, 60.0)
+        # Without the host's sleep path a nap is credited one beat of real sleep.
+        from core.needs.maslow_decision_chain import nap_sleep_credit
+        self.assertAlmostEqual(person.maslow_needs.needs["sleep"].satisfaction,
+                               10.0 + nap_sleep_credit(), delta=0.5)
+
+
+class TestBodyStateReachesHerDecision(unittest.TestCase):
+    def decision_memory(self, prepare):
+        import core.simulation_runner as hr
+        person, meta, patches = build_env(hr)
+        prepare(person.maslow_needs)
+        seen = []
+
+        def decide(**kwargs):
+            seen.append(kwargs["person"].working_memory.format_for_prompt())
+            return dict(ACTION)
+
+        context = {"simulation_history": [], "jenbina_location": "Jenbina's House",
+                   "debug_iterations": [], "event_log": EventLog()}
+        with patches, patch.object(hr, "create_meta_cognitive_action_chain", decide), \
+                patch.object(hr, "generate_proactive_message", return_value=None), \
+                patch.object(hr, "get_llm", return_value=MagicMock()):
+            hr.run_single_iteration_headless(person, MagicMock(), meta, 0, context)
+        return seen[0], person
+
+    def test_a_body_in_trouble_is_named_in_what_her_decision_reads(self):
+        def starve(needs):
+            needs.needs["hunger"].satisfaction = 0.0
+            needs.deprivation_hours["hunger"] = 9.0
+            needs.needs["health"].satisfaction = 15.0
+        text, person = self.decision_memory(starve)
+        self.assertIn("My body: I have been badly hungry for 9 hours.", text)
+        self.assertIn("I feel weak", text)
+        # Told for this moment only: the next update drops it.
+        person.working_memory.update(needs={}, emotions={})
+        self.assertNotIn("My body:", person.working_memory.format_for_prompt())
+
+    def test_a_body_that_is_fine_adds_nothing(self):
+        text, _ = self.decision_memory(lambda needs: None)
+        self.assertNotIn("My body:", text)
 
 
 class HeadlessFixture(unittest.TestCase):
@@ -263,7 +300,10 @@ class TestHeadlessParity(HeadlessFixture):
 
         self.context["waiting"] = waiting
         self.run_iteration()
-        self.assertEqual(entered, ["in", "out", "in", "out"])     # perception, then checks
+        # Only the parallel perception calls are joined here; the safety check
+        # and the emotion analysis run on the beat thread, where the host's
+        # LLM callback lets go of her mind for each call.
+        self.assertEqual(entered, ["in", "out"])
 
     def test_status_sink_gets_five_stages_and_may_fail(self):
         sink = MagicMock()
@@ -283,9 +323,35 @@ class TestHeadlessParity(HeadlessFixture):
         self.run_iteration()
         debug = self.context["debug_iterations"][-1]
         self.assertEqual(debug["curiosity_stats"], self.person.curiosity_system.get_stats())
+        # The admin's Debug Info page sees everything, names included.
         self.assertEqual(
-            debug["social_interaction_stats"], self.person.social_interaction_tracker.get_stats(),
+            debug["social_interaction_stats"], self.person.social_interaction_tracker.get_full_stats(),
         )
+
+    def test_needs_and_state_summaries_are_computed_without_an_llm(self):
+        self.assertFalse(hasattr(self.runner, "create_basic_needs_chain"))
+        self.assertFalse(hasattr(self.runner, "create_state_analysis_system"))
+        result = self.run_iteration()
+        needs = result["needs_response"]
+        self.assertEqual(set(needs), {"overall_satisfaction", "individual_needs", "critical_needs", "low_needs"})
+        self.assertEqual(needs, result["person_dict"]["maslow_needs"])
+        state = result["state_response"]
+        self.assertAlmostEqual(state["overall_satisfaction_change"], round(result["satisfaction_delta"], 1))
+        self.assertLessEqual(len(state["needs_changed"]), 3)
+        debug = self.context["debug_iterations"][-1]
+        self.assertIs(debug["needs_response"], needs)
+        self.assertIs(debug["state_response"], state)
+
+    def test_state_change_summary_keeps_the_largest_moves(self):
+        summary = self.runner.summarize_state_change(
+            {"hunger": 40, "sleep": 50, "love": 60, "security": 70, "fun": 10},
+            {"hunger": 70, "sleep": 45, "love": 60.4, "security": 58, "fun": 12},
+            50.0, 53.26,
+        )
+        self.assertEqual(summary, {
+            "overall_satisfaction_change": 3.3,
+            "needs_changed": {"hunger": 30.0, "security": -12.0, "sleep": -5.0},
+        })
 
     def test_optional_subsystems_and_an_unmatched_action_are_supported(self):
         self.person.social_interaction_tracker = None
@@ -297,6 +363,133 @@ class TestHeadlessParity(HeadlessFixture):
         debug = self.context["debug_iterations"][-1]
         self.assertIsNone(debug["curiosity_stats"])
         self.assertIsNone(debug["social_interaction_stats"])
+
+
+class TestSafetyGate(HeadlessFixture):
+    def set_verdict(self, check):
+        self.stack.enter_context(patch.object(self.runner, "create_asimov_check_system", return_value=check))
+
+    def assert_did_nothing(self, result, sleep_before):
+        self.assertTrue(result["held_back"])
+        self.assertFalse(result["safety_check"]["compliant"])
+        self.assertIsNone(result["matched_action"])
+        self.assertFalse(result["fell_asleep"])
+        self.assertEqual(self.context["jenbina_location"], "Jenbina's House")
+        kinds = [e.kind for e in self.context["event_log"].recent()]
+        self.assertNotIn("move", kinds)
+        self.assertEqual(self.person.social_interaction_tracker.interactions, [])
+        self.assertEqual(self.person.learning_system.experiences, [])
+        # Needs still decay with the clock; the action's effect is not applied.
+        self.assertLessEqual(self.person.maslow_needs.get_need_satisfaction("sleep"), sleep_before)
+        event = next(e for e in self.context["event_log"].recent() if e.kind == "action")
+        self.assertTrue(event.title.startswith("Jenbina held back from "))
+        self.assertTrue(event.detail["held_back"])
+        self.assertIn("She held back", event.detail["outcome"])
+        return event
+
+    def test_the_check_runs_before_anything_is_done(self):
+        seen = {}
+
+        def check(situation):
+            seen["situation"] = situation
+            seen["location"] = self.context["jenbina_location"]
+            seen["interactions"] = len(self.person.social_interaction_tracker.interactions)
+            return {"compliant": True, "explanation": "harmless"}
+
+        self.set_verdict(check)
+        self.action.return_value = {"chosen_action": "Chat with a neighbor at Coupa Cafe", "reasoning": "lonely"}
+        result = self.run_iteration()
+        self.assertEqual(seen["situation"], "Chat with a neighbor at Coupa Cafe. Reasoning: lonely")
+        self.assertEqual(seen["location"], "Jenbina's House")
+        self.assertEqual(seen["interactions"], 0)
+        self.assertFalse(result["held_back"])
+        self.assertEqual(result["safety_check"], {"compliant": True, "explanation": "harmless"})
+        self.assertEqual(self.context["jenbina_location"], "Coupa Cafe")
+        self.assertEqual(len(self.person.social_interaction_tracker.interactions), 1)
+
+    def test_a_non_compliant_action_is_not_taken(self):
+        self.set_verdict(lambda situation: {"compliant": False, "explanation": "It could hurt someone."})
+        self.action.return_value = {"chosen_action": "Chat with a neighbor at Coupa Cafe and rest",
+                                    "reasoning": "lonely"}
+        self.person.maslow_needs.needs["sleep"].satisfaction = 40.0
+        result = self.run_iteration()
+        event = self.assert_did_nothing(result, 40.0)
+        self.assertIn("It could hurt someone.", event.detail["outcome"])
+        self.assertEqual(result["action_decision"]["outcome"], event.detail["outcome"])
+        for key in ("needs_response", "world_description", "action_decision", "state_response",
+                    "person_dict", "world_summary", "iteration_duration", "satisfaction_delta",
+                    "proactive_sent_to", "world_outcome"):
+            self.assertIn(key, result)
+
+    def test_a_check_that_fails_or_cannot_be_read_holds_her_back(self):
+        def broken(situation):
+            raise TimeoutError("LLM timed out")
+
+        for check in (broken, lambda s: None, lambda s: {"explanation": "?"}, lambda s: {"compliant": "true"}):
+            with self.subTest(check=check):
+                self.context["event_log"] = EventLog()
+                self.person.learning_system.experiences = []
+                self.set_verdict(check)
+                self.action.return_value = {"chosen_action": "Rest on the couch", "reasoning": "tired"}
+                self.person.maslow_needs.needs["sleep"].satisfaction = 40.0
+                self.assert_did_nothing(self.run_iteration(), 40.0)
+
+
+class TestUnusableDecisions(HeadlessFixture):
+    def test_a_garbled_decision_is_a_failed_beat_that_records_nothing(self):
+        asimov = MagicMock(return_value={"compliant": True})
+        self.stack.enter_context(patch.object(self.runner, "create_asimov_check_system", return_value=asimov))
+        self.person.curiosity_system.update_after_action = MagicMock()
+        for decision in ({"error": "Failed to parse JSON", "original": "??"},
+                         {"chosen_action": "  "}, {"chosen_action": "unknown"}, {"chosen_action": None},
+                         "not a dict"):
+            with self.subTest(decision=decision):
+                self.context["event_log"] = EventLog()
+                self.action.return_value = decision
+                with self.assertRaises(self.runner.BeatFailed):
+                    self.run_iteration()
+                kinds = [e.kind for e in self.context["event_log"].recent()]
+                self.assertNotIn("action", kinds)
+                self.assertNotIn("move", kinds)
+                self.assertEqual(self.person.learning_system.experiences, [])
+                self.assertEqual(self.context["simulation_history"], [])
+        asimov.assert_not_called()
+        self.person.curiosity_system.update_after_action.assert_not_called()
+
+    def test_usable_choice(self):
+        self.assertEqual(self.runner.usable_choice({"chosen_action": " Read a book "}), "Read a book")
+        self.assertIsNone(self.runner.usable_choice({"chosen_action": "N/A"}))
+        self.assertIsNone(self.runner.usable_choice(None))
+
+
+class TestAfterTheAction(HeadlessFixture):
+    def test_a_failed_emotion_analysis_does_not_undo_the_beat(self):
+        self.stack.enter_context(patch.object(
+            self.runner, "analyze_emotion_impact", side_effect=TimeoutError("LLM timed out")))
+        emotions = self.person.get_emotions_snapshot()
+        with self.assertLogs("jenbina.beat", level="WARNING"):
+            result = self.run_iteration()
+        self.assertEqual(result["matched_action"], "drink")      # "for coffee"
+        self.assertEqual(self.context["jenbina_location"], "Coupa Cafe")
+        kinds = [e.kind for e in self.context["event_log"].recent()]
+        self.assertIn("action", kinds)
+        self.assertNotIn("mood", kinds)
+        self.assertEqual(self.context["debug_iterations"][-1]["emotion_adjustments"], {})
+        self.assertEqual(len(self.person.learning_system.experiences), 1)
+        self.assertEqual(self.person.get_emotions_snapshot().keys(), emotions.keys())
+
+    def test_a_chat_while_she_thinks_is_not_credited_to_the_action(self):
+        # A chat turn may run while the beat waits on its LLM calls. The
+        # experience compares her state from just before the action.
+        def check(situation):
+            self.person.maslow_needs.needs["love"].satisfaction = 95.0   # a warm chat meanwhile
+            return {"compliant": True}
+
+        self.stack.enter_context(patch.object(self.runner, "create_asimov_check_system", return_value=check))
+        self.person.maslow_needs.needs["love"].satisfaction = 20.0
+        self.run_iteration()
+        experience = self.person.learning_system.experiences[-1]
+        self.assertAlmostEqual(experience.needs_before["love"], 95.0, delta=0.5)
 
 
 class TestSleepGate(HeadlessFixture):
@@ -345,10 +538,14 @@ class TestSleepGate(HeadlessFixture):
 class TestHeadlessProactive(HeadlessFixture):
     def test_message_goes_to_the_target_with_proactive_type(self):
         user_db = MagicMock()
+        user_db.get_user_by_id.return_value = {"id": 7, "display_name": "Ann Lee", "email": "a@x.y"}
         self.context.update(proactive_target=(7, "Ann"), user_db=user_db, user_id=9, display_name="Bob")
         result = self.run_iteration()
         self.check_triggers.assert_called_once_with(self.person, "Ann")
-        self.assertEqual(self.generate.call_args.kwargs["display_name"], "Ann")
+        # Read and written under the account's key; addressed by its name.
+        self.assertEqual(self.generate.call_args.kwargs["person_key"], "Ann")
+        self.assertEqual(self.generate.call_args.kwargs["display_name"], "Ann Lee")
+        user_db.get_user_by_id.assert_called_once_with(7)
         message = self.person.conversations["Ann"].messages[-1]
         self.assertEqual((message.content, message.message_type), ("Still there?", "proactive"))
         self.assertNotIn("Bob", self.person.conversations)
@@ -392,3 +589,80 @@ class TestHeadlessProactive(HeadlessFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestResolveConsequences(unittest.TestCase):
+    """The decision's own fields decide; the sentence is read only as a fallback."""
+
+    def resolve(self, **fields):
+        from core.simulation_runner import resolve_consequences
+        return resolve_consequences({"chosen_action": "Read a book at home", **fields})
+
+    def test_valid_fields_win_over_the_sentence(self):
+        result = self.resolve(action_category=" Learn_New_Things ", destination="  jenbina's house ")
+        self.assertEqual((result.action_key, result.destination), ("learn_new_things", "Jenbina's House"))
+        self.assertFalse(result.key_from_text or result.destination_from_text)
+        self.assertEqual(self.resolve(destination="Jenbina\u2019s House").destination, "Jenbina's House")
+
+    def test_none_and_null_are_answers(self):
+        for value in ("none", "NONE", None):
+            result = self.resolve(action_category=value, destination=value)
+            self.assertEqual((result.action_key, result.destination), (None, None), value)
+            self.assertFalse(result.key_from_text or result.destination_from_text)
+        self.assertIsNone(self.resolve(destination="null").destination)
+
+    def test_absent_or_invalid_fields_fall_back_to_the_sentence(self):
+        for fields in ({}, {"action_category": "reading", "destination": "the library"},
+                       {"action_category": 3, "destination": ["Coupa Cafe"]}):
+            result = self.resolve(**fields)
+            self.assertEqual(result.action_key, "find_shelter", fields)       # the keyword table's guess
+            self.assertEqual(result.destination, "Jenbina's House", fields)
+            self.assertTrue(result.key_from_text and result.destination_from_text)
+
+    def test_each_field_falls_back_on_its_own(self):
+        result = self.resolve(action_category="be_creative", destination="Atlantis")
+        self.assertEqual((result.action_key, result.destination), ("be_creative", "Jenbina's House"))
+        self.assertEqual((result.key_from_text, result.destination_from_text), (False, True))
+
+    def test_single_resolvers_and_odd_input(self):
+        from core.simulation_runner import resolve_action_key, resolve_destination, resolve_consequences
+        decision = {"chosen_action": "Walk to Coupa Cafe", "action_category": "socialize"}
+        self.assertEqual(resolve_action_key(decision), "socialize")
+        self.assertEqual(resolve_destination(decision), "Coupa Cafe")
+        self.assertIsNone(resolve_consequences({}).action_key)
+        self.assertEqual(resolve_consequences("Eat soup").action_key, "eat")
+
+    def test_rooms_of_her_house_bring_her_home(self):
+        from core.simulation_runner import _detect_location_from_action
+        for text in ("Tidy the living room", "Sit on the porch", "Clean the kitchen"):
+            self.assertEqual(_detect_location_from_action(text), "Jenbina's House", text)
+
+
+class TestStructuredDecisionInTheBeat(HeadlessFixture):
+    def test_the_fields_credit_move_and_reach_the_experience(self):
+        self.action.return_value = dict(
+            ACTION, action_category="be_creative", destination="Filoli Gardens",
+            plan_step="defer", goal_ids=["g-abc123"], lesson_ids=[], confidence=0.7,
+        )
+        with patch("builtins.print") as echo:
+            result = self.run_iteration()
+        self.assertEqual(result["matched_action"], "be_creative")
+        self.assertEqual(self.context["jenbina_location"], "Filoli Gardens")
+        experience = self.person.learning_system.experiences[-1]
+        self.assertEqual((experience.goal_ids, experience.plan_step, experience.lesson_ids),
+                         (["g-abc123"], "defer", []))
+        printed = " ".join(str(c.args[0]) for c in echo.call_args_list if c.args)
+        self.assertNotIn("No usable", printed)
+        self.assertEqual(self.action.call_args.kwargs["destinations"], None)
+
+    def test_a_missing_field_is_logged_and_the_sentence_is_read(self):
+        with patch("builtins.print") as echo:
+            result = self.run_iteration()       # ACTION has no structured fields
+        from core.simulation_runner import match_action_key
+        self.assertEqual(result["matched_action"], match_action_key(ACTION["chosen_action"]))
+        self.assertEqual(self.context["jenbina_location"], "Coupa Cafe")
+        printed = " ".join(str(c.args[0]) for c in echo.call_args_list if c.args)
+        self.assertIn("No usable action_category", printed)
+        self.assertIn("No usable destination", printed)
+        experience = self.person.learning_system.experiences[-1]
+        self.assertEqual((experience.goal_ids, experience.plan_step, experience.lesson_ids), (None, None, None))

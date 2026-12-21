@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
 from core.heartbeat.being import BeingStateError
-from core.heartbeat.host import _PROCESS_HOST, JenbinaHost, NotHostingError, process_host
+from core.heartbeat.host import (
+    _PROCESS_HOST, ChatRefused, JenbinaHost, NotHostingError, process_host,
+)
 from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAIT, WAKE, RhythmConfig, Step,
 )
@@ -317,6 +319,39 @@ class TestBeats(HostCase):
             "needs_response": {"overall_satisfaction": 70}, "world_description": {"weather": "clear"},
             "action_decision": {"chosen_action": "Read a book"}, "state_response": {"mood": "content"},
         })
+
+    def test_her_note_about_her_own_thinking_survives_a_restart(self):
+        from core.cognition.meta_cognition import MetaCognitiveSystem
+        self.host.stop()
+        first = self.make_host(meta_cognitive_system=MetaCognitiveSystem(MagicMock()))
+        self.assertTrue(first.start(threads=False))
+        self.assertEqual(first.meta_cognitive_system.last_reflection, "")   # old saves have none
+
+        def reflecting(**kwargs):
+            kwargs["meta_cognitive_system"].restore_reflection("I rushed; slow down next time.")
+            return self.iteration(**kwargs)
+
+        first.iteration_fn = reflecting
+        first.tick()
+        self.assertEqual(first.situation.reflection, "I rushed; slow down next time.")
+        first.stop()
+        again = self.make_host(meta_cognitive_system=MetaCognitiveSystem(MagicMock()))
+        self.assertTrue(again.start(threads=False))
+        self.assertEqual(again.meta_cognitive_system.last_reflection, "I rushed; slow down next time.")
+        self.assertEqual(again.meta_cognitive_system.format_reflection_for_prompt(),
+                         "I rushed; slow down next time.")
+
+    def test_a_beat_with_no_usable_decision_counts_as_a_failure(self):
+        from core.simulation_runner import BeatFailed
+
+        def undecided(**kwargs):
+            raise BeatFailed("Her decision had no usable chosen action.")
+
+        self.host.iteration_fn = undecided
+        self.host.tick()
+        self.assertEqual(self.host.situation.consecutive_failures, 1)
+        self.assertEqual(self.host.situation.history, [])
+        self.assertEqual(self.host.situation.beat_index, 0)
 
     def test_no_second_beat_before_the_interval(self):
         self.host.tick()
@@ -632,14 +667,14 @@ class TestTalkingDuringAMoment(HostCase):
 
         self.host.iteration_fn = during_the_beat
         self.assertEqual(self.host.tick(), Step(BEAT))
-        messages = [m.content for m in self.host.person.conversations["Ann"].messages]
+        messages = [m.content for m in self.host.person.conversations["user:1"].messages]
         self.assertEqual(messages, ["are you there?", "yes"])
         self.assertEqual(self.host.situation.beats_count, 1)
         self.assertEqual(self.host.situation.last_chat_at, self.now)
         again = self.make_host()
         self.host.stop()
         self.assertTrue(again.start(threads=False))
-        self.assertEqual(len(again.person.conversations["Ann"].messages), 2)     # the beat's save kept the chat
+        self.assertEqual(len(again.person.conversations["user:1"].messages), 2)     # the beat's save kept the chat
 
     def test_a_second_beat_cannot_start_inside_the_first(self):
         results = []
@@ -720,7 +755,7 @@ class TestTurnsAndStepOnce(HostCase):
         self.host.tick()
         self.advance(minutes=20)
         with self.host.chat_turn(ANN) as turn:
-            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("Ann", 1, False))
+            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("user:1", 1, False))
             self.advance(minutes=10)
         self.assertEqual(self.host.situation.last_chat_at, self.now)
         self.assertEqual(self.host.tick(), Step(WAIT, "attention"))
@@ -737,7 +772,7 @@ class TestTurnsAndStepOnce(HostCase):
                 self.host.person.receive_message(turn.person_key, "saved even on failure")
                 raise ValueError("chat failed")
         saved = Person.deserialize(self.store.load_state()[0])
-        self.assertEqual(saved.conversations["Bob"].messages[-1].content, "saved even on failure")
+        self.assertEqual(saved.conversations["user:2"].messages[-1].content, "saved even on failure")
 
     def test_greeting_turn_yields_none_while_the_mind_is_busy_and_pulse_keeps_running(self):
         acquired, release = threading.Event(), threading.Event()
@@ -761,11 +796,11 @@ class TestTurnsAndStepOnce(HostCase):
 
     def test_greeting_turn_saves_without_taking_attention(self):
         with self.host.greeting_turn(ANN) as turn:
-            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("Ann", 1, False))
+            self.assertEqual((turn.person_key, turn.user_id, turn.woken), ("user:1", 1, False))
             self.host.person.send_message(turn.person_key, "hello", "greeting")
         self.assertIsNone(self.host.situation.last_chat_at)
         saved = Person.deserialize(self.store.load_state()[0])
-        self.assertEqual(saved.conversations["Ann"].messages[-1].message_type, "greeting")
+        self.assertEqual(saved.conversations["user:1"].messages[-1].message_type, "greeting")
 
     def test_step_once_ignores_interval_attention_and_backoff_but_not_cap_or_sleep(self):
         self.host.tick()
@@ -827,14 +862,189 @@ class TestTurnsAndStepOnce(HostCase):
             )
         self.advance(minutes=3)
         self.host.tick()
-        self.assertEqual(self.calls[-1]["context"]["proactive_target"], (1, "Ann"))
+        self.assertEqual(self.calls[-1]["context"]["proactive_target"], (1, "user:1"))
 
     def test_person_keys_are_cached_per_account_and_names_stay_distinct(self):
         with patch.object(self.store, "person_key", wraps=self.store.person_key) as key:
-            self.assertEqual(self.host.person_key(ANN), "Ann")
-            self.assertEqual(self.host.person_key({"id": 1, "display_name": "Anne"}), "Ann")
-            key.assert_called_once_with(1, "Ann")
-        self.assertEqual(self.host.person_key({"id": 2, "display_name": "Ann"}), "Ann (2)")
+            self.assertEqual(self.host.person_key(ANN), "user:1")
+            self.assertEqual(self.host.person_key({"id": 1, "display_name": "Anne"}), "user:1")
+            key.assert_called_once()
+        self.assertEqual(self.host.person_key({"id": 2, "display_name": "Ann"}), "user:2")
+
+    def test_a_new_account_never_gets_a_key_that_holds_her_data(self):
+        # Something of hers is still kept under "user:3" (say, from an older save).
+        self.host.person.receive_message("user:3", "NOT-YOURS")
+        key = self.host.person_key({"id": 3, "display_name": "Ann"})
+        self.assertNotEqual(key, "user:3")
+        self.assertNotIn(key, self.host.person.conversations)
+
+    def test_a_turn_refused_by_admit_neither_wakes_her_nor_takes_attention(self):
+        self.put_to_sleep(self.now)
+        with self.assertRaises(ChatRefused) as refused:
+            with self.host.chat_turn(ANN, admit=lambda: "Come back later"):
+                self.fail("a refused turn must not run")
+        self.assertEqual(refused.exception.notice, "Come back later")
+        self.assertEqual(self.host.situation.phase, ASLEEP)
+        self.assertIsNone(self.host.situation.last_chat_at)
+        with self.host.chat_turn(ANN, admit=lambda: None) as turn:
+            self.assertTrue(turn.woken)
+
+    def test_two_pages_with_one_message_left_cannot_both_pass_the_limit(self):
+        kept = []                                       # the messages stored inside a turn
+        admit = lambda: "limit" if len(kept) >= 1 else None
+        inside, release = threading.Event(), threading.Event()
+        outcomes = []
+
+        def first():
+            with self.host.chat_turn(ANN, admit=admit):
+                inside.set()
+                release.wait(5)
+                kept.append("one")
+            outcomes.append("first sent")
+
+        def second():
+            try:
+                with self.host.chat_turn(ANN, admit=admit):
+                    kept.append("two")
+                outcomes.append("second sent")
+            except ChatRefused:
+                outcomes.append("second refused")
+
+        a = threading.Thread(target=first)
+        a.start()
+        self.assertTrue(inside.wait(5))
+        b = threading.Thread(target=second)
+        b.start()                                       # passed the early check; waits for the lock
+        release.set()
+        a.join(5)
+        b.join(5)
+        self.assertEqual(kept, ["one"])
+        self.assertCountEqual(outcomes, ["first sent", "second refused"])
+
+    def test_a_turn_carries_how_she_addresses_the_person(self):
+        with self.host.chat_turn({"id": 2, "display_name": "  Ann "}) as turn:
+            self.assertEqual((turn.person_key, turn.display_name), ("user:2", "Ann"))
+
+
+class TestHeartLoop(HostCase):
+    def test_an_exception_from_a_pass_does_not_end_the_heart(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0)
+        passes = []
+
+        def tick():
+            passes.append(1)
+            if len(passes) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            if len(passes) == 3:
+                self.host._stop.set()                    # a stop request still ends it
+            return Step(WAIT)
+
+        with patch.object(self.host, "tick", side_effect=tick):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR") as logs:
+                self.host._heart_loop()
+        self.assertEqual(len(passes), 3)
+        self.assertIn("Traceback", "\n".join(logs.output))
+
+    def test_a_lost_lease_still_ends_the_heart(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0)
+        passes = []
+
+        def tick():
+            passes.append(1)
+            self.host._lost_lease()
+            raise RuntimeError("after the lease was lost")
+
+        with patch.object(self.host, "tick", side_effect=tick):
+            with self.assertLogs("jenbina.heartbeat", level="ERROR"):
+                self.host._heart_loop()
+        self.assertEqual(len(passes), 1)
+        self.assertFalse(self.host.hosting)
+
+
+class TestRealStakes(HostCase):
+    def test_collapse_puts_her_to_sleep_without_a_beat_and_she_wakes_by_the_usual_rules(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.host.situation.last_beat_at = self.now - timedelta(minutes=1)
+        self.assertEqual(self.host.tick(), Step(FALL_ASLEEP, "collapsed"))
+        self.assertEqual(self.calls, [])
+        event = self.store.get_events()[-1]
+        self.assertEqual((event["kind"], event["title"]), ("sleep", "Collapsed from exhaustion"))
+        self.assertEqual(event["detail"]["reason"], "collapsed")
+        steps = self.live(hours=7)
+        self.assertIn(Step(WAKE, "morning"), steps)
+        self.assertEqual(self.host.situation.phase, AWAKE)
+        self.assertFalse(needs.collapsed)
+        self.assertGreater(needs.get_need_satisfaction("sleep"), 60.0)
+
+    def test_disabled_sleep_keeps_her_awake_even_collapsed(self):
+        host = self.host
+        host.config = RhythmConfig(sleep_enabled=False)
+        host.person.maslow_needs.needs["sleep"].satisfaction = 0.0
+        host.person.maslow_needs.sleep_empty_hours = 5.0
+        self.assertEqual(host.tick(), Step(BEAT))
+        self.assertEqual(host.situation.phase, AWAKE)
+
+    def test_disabled_sleep_runs_a_requested_step_even_collapsed(self):
+        host = self.host
+        host.config = RhythmConfig(sleep_enabled=False)
+        host.tick()
+        calls = len(self.calls)
+        host.person.maslow_needs.needs["sleep"].satisfaction = 0.0
+        host.person.maslow_needs.sleep_empty_hours = 5.0
+        self.advance(minutes=1)
+        self.assertEqual(host.request_step(), "requested")
+        self.assertEqual(host.tick(), Step(BEAT, "requested"))
+        self.assertEqual(len(self.calls), calls + 1)
+        self.assertFalse(host.status().step_requested)
+
+    def test_with_sleep_a_collapse_still_overrides_a_requested_step(self):
+        host = self.host
+        host.tick()
+        calls = len(self.calls)
+        needs = host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.advance(minutes=1)
+        self.assertEqual(host.request_step(), "requested")
+        self.assertEqual(host.tick(), Step(FALL_ASLEEP, "collapsed"))
+        self.assertEqual(len(self.calls), calls)
+
+    def test_step_once_on_a_collapsed_body_falls_asleep_instead_of_acting(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.assertEqual(self.host.step_once(), "asleep")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.host.situation.phase, ASLEEP)
+        event = self.store.get_events()[-1]
+        self.assertEqual((event["kind"], event["detail"]["reason"]), ("sleep", "collapsed"))
+        self.assertEqual(self.host.step_once(), "asleep")       # repeated steps do not wake her to act
+        self.assertEqual(self.calls, [])
+
+    def test_step_once_on_a_collapsed_body_acts_when_sleep_is_disabled(self):
+        self.host.config = RhythmConfig(sleep_enabled=False)
+        needs = self.host.person.maslow_needs
+        needs.needs["sleep"].satisfaction = 0.0
+        needs.sleep_empty_hours = 2.0
+        self.assertEqual(self.host.step_once(), "done")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_consequences_reach_her_timeline_when_they_begin_and_end(self):
+        needs = self.host.person.maslow_needs
+        needs.needs["hunger"].satisfaction = 0.0
+        self.live(hours=3)
+        body = [e for e in self.store.get_events() if e["kind"] == "body"]
+        self.assertEqual(len(body), 1)
+        self.assertEqual(body[0]["detail"]["condition"], "deprived")
+        self.assertTrue(body[0]["detail"]["started"])
+        self.assertIn("hunger", body[0]["title"])
+        needs.needs["hunger"].satisfaction = 100.0
+        self.live(minutes=20)
+        body = [e for e in self.store.get_events() if e["kind"] == "body"]
+        self.assertEqual(len(body), 2)
+        self.assertFalse(body[1]["detail"]["started"])
 
 
 class TestUnreadableState(HostCase):

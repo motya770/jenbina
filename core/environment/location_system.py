@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import random
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from datetime import datetime, time
@@ -458,6 +459,12 @@ class PaloAltoLocationSystem:
         }
 
 # Example usage
+@lru_cache(maxsize=1)
+def known_location_names() -> Tuple[str, ...]:
+    """The names of every place in the described world, in table order."""
+    return tuple(PaloAltoLocationSystem().locations)
+
+
 if __name__ == "__main__":
     location_system = PaloAltoLocationSystem()
     

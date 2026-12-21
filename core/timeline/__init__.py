@@ -2,6 +2,7 @@
 
 from .events import (
     ACTION,
+    BODY,
     GAP,
     GOAL,
     KINDS,
@@ -9,6 +10,7 @@ from .events import (
     MOVE,
     PLAN,
     SLEEP,
+    SURPRISE,
     THOUGHT,
     WAKE,
     EventLog,
@@ -17,12 +19,14 @@ from .events import (
     format_duration,
     lessons_text,
     make_action,
+    make_body,
     make_goal,
     make_gap,
     make_mood,
     make_move,
     make_plan,
     make_sleep,
+    make_surprise,
     make_thought,
     make_wake,
     mood_changes,
@@ -36,15 +40,16 @@ from .recording import (
     record_plan_finished,
     record_plan_step,
     record_replan,
+    record_surprise,
     record_thought,
     snapshot_goals,
 )
 
 __all__ = [
-    "ACTION", "GAP", "GOAL", "KINDS", "MOOD", "MOVE", "PLAN", "SLEEP", "THOUGHT", "WAKE",
-    "EventLog", "LifeEventLog", "TimelineEvent", "format_duration", "lessons_text", "make_action", "make_goal",
-    "make_gap", "make_mood", "make_move", "make_plan", "make_sleep", "make_thought", "make_wake", "mood_changes", "shorten",
+    "ACTION", "BODY", "GAP", "GOAL", "KINDS", "MOOD", "MOVE", "PLAN", "SLEEP", "SURPRISE", "THOUGHT", "WAKE",
+    "EventLog", "LifeEventLog", "TimelineEvent", "format_duration", "lessons_text", "make_action", "make_body", "make_goal",
+    "make_gap", "make_mood", "make_move", "make_plan", "make_sleep", "make_surprise", "make_thought", "make_wake", "mood_changes", "shorten",
     "record_action", "record_goal_changes", "record_mood", "record_move",
-    "record_plan_finished", "record_plan_step", "record_replan", "record_thought",
+    "record_plan_finished", "record_plan_step", "record_replan", "record_surprise", "record_thought",
     "snapshot_goals",
 ]
