@@ -1196,10 +1196,19 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     # Proactive message check (headless)
     # ==================================================================
     proactive_sent_to = None
+    still_hosting = context.get("still_hosting")
+
+    def make_sure_she_is_still_ours():
+        # The beat may have outlived its host's claim on her; then she is not
+        # this process's to speak for.
+        if still_hosting is not None and not still_hosting():
+            raise BeatAbandoned("Her host stopped hosting her during this beat.")
+
     try:
         target = context.get("proactive_target")
         triggers = _check_proactive_triggers(person, target[1]) if target is not None else None
         if triggers:
+            make_sure_she_is_still_ours()
             user_id, person_key = target
             recent_actions_for_msg, world_context_for_msg = history_context(
                 context.get("simulation_history", [])
@@ -1220,6 +1229,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 world_context=world_context_for_msg,
             )
             if message:
+                make_sure_she_is_still_ours()
                 person.send_message(person_key, message, "proactive")
                 if person.social_cognition is not None:
                     person.social_cognition.get_or_create_model(person_key).last_proactive_at = datetime.now()
@@ -1228,6 +1238,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 if user_db is not None:
                     user_db.store_message(user_id, "Jenbina", message, "proactive_message")
                 print(f"  Proactive message sent ({len(message)} chars)")
+    except BeatAbandoned:
+        raise
     except Exception as e:
         print(f"  Proactive message check failed: {e}")
 

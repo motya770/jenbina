@@ -299,11 +299,16 @@ class EventLog:
 
 
 class LifeEventLog(EventLog):
-    """Her shared life stream, persisted without a per-account owner."""
+    """Her shared life stream, persisted without a per-account owner.
 
-    def __init__(self, store):
+    With the ``owner`` id of a host's tenure it writes only while that tenure
+    still holds her: afterwards nothing is written.
+    """
+
+    def __init__(self, store, owner: Optional[str] = None):
         super().__init__()
         self.store = store
+        self.owner = owner
 
     @property
     def persistent(self) -> bool:
@@ -313,7 +318,8 @@ class LifeEventLog(EventLog):
         if event is None:
             return None
         try:
-            event.id = self.store.store_event(event.kind, event.title, event.detail, event.created_at)
+            event.id = self.store.store_event(event.kind, event.title, event.detail, event.created_at,
+                                              owner=self.owner)
         except Exception as exc:  # noqa: BLE001 - logging must never break her life
             print(f"LifeEventLog: could not store {event.kind} event: {exc}")
         return event

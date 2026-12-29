@@ -14,12 +14,14 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.auth.user_db import UserDatabase
 from core.friends.contact import Contact
+from core.heartbeat.store import BeingStore
 from core.timeline import (
     GAP,
     KINDS,
     SLEEP,
     WAKE,
     EventLog,
+    LifeEventLog,
     TimelineEvent,
     format_duration,
     lessons_text,
@@ -186,6 +188,21 @@ class TestEventLog(unittest.TestCase):
         db.store_event.side_effect = RuntimeError("disk")
         ev = EventLog(db, 1).record(make_move("a", "b"))
         self.assertEqual(ev.title, "Walked from a to b")
+
+
+class TestLifeLogOfAnOwner(unittest.TestCase):
+    def test_it_writes_only_while_she_is_theirs_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = BeingStore(os.path.join(tmp, "users.db"))
+            store.acquire_lease("a:1:x", T, timedelta(seconds=120))
+            log = LifeEventLog(store, owner="a:1:x")
+            self.assertIsNotNone(log.record(make_sleep("night")).id)
+            store.release_lease("a:1:x")
+            store.acquire_lease("b:2:y", T, timedelta(seconds=120))
+            with patch("builtins.print"):
+                self.assertIsNone(log.record(make_gap(timedelta(hours=1))).id)
+            self.assertEqual([e["kind"] for e in store.get_events()], ["sleep"])
+            self.assertEqual([e.kind for e in log.recent()], ["sleep"])       # reading is anyone's
 
 
 class TestRecording(unittest.TestCase):

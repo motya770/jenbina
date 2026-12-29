@@ -814,7 +814,9 @@ class TestSavedWorldMemory(unittest.TestCase):
         self.assertEqual(Situation.from_dict({"world": "nonsense"}, NOON).world, {})
 
     def test_the_host_hands_the_runner_its_world_and_that_worlds_memory(self):
-        from core.heartbeat.host import JenbinaHost
+        import threading
+
+        from core.heartbeat.host import JenbinaHost, Tenure
         seen = {}
 
         def iteration(**kwargs):
@@ -829,6 +831,7 @@ class TestSavedWorldMemory(unittest.TestCase):
                            clock=lambda: NOON, iteration_fn=iteration, meta_cognitive_system=MagicMock(),
                            owner="test", world_provider=world)
         host.person = SimpleNamespace()
+        host._tenure = Tenure("test", threading.Event())       # a beat belongs to a takeover
         with patch("core.heartbeat.host.choose_outreach_target", return_value=None):
             host._beat(NOON)
         self.assertIs(seen["world_provider"], world)

@@ -1,7 +1,9 @@
 """The host owns one live mind; its clock, runner and database are local fakes."""
 
+import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -19,6 +21,7 @@ from core.heartbeat.rhythm import (
 )
 from core.person.person import Message, Person
 from core.heartbeat.store import BeingStore
+from core.timeline import TimelineEvent
 
 
 NOW = datetime(2026, 11, 15, 12, 0)
@@ -279,7 +282,7 @@ class TestOwnership(HostCase):
                 self.host.stop()
                 return Step(WAIT)
             with patch.object(self.host, "tick", side_effect=tick_and_stop) as tick, \
-                    patch.object(self.host._stop, "wait", side_effect=[False, True]):
+                    patch.object(self.host._tenure.stop, "wait", side_effect=[False, True]):
                 self.host.run_forever()
             tick.assert_called_once()
             self.assertEqual(thread.call_count, 1)
@@ -929,6 +932,7 @@ class TestTurnsAndStepOnce(HostCase):
 class TestHeartLoop(HostCase):
     def test_an_exception_from_a_pass_does_not_end_the_heart(self):
         self.host.config = RhythmConfig(loop_period_seconds=0)
+        tenure = self.host._tenure
         passes = []
 
         def tick():
@@ -936,17 +940,18 @@ class TestHeartLoop(HostCase):
             if len(passes) == 1:
                 raise sqlite3.OperationalError("database is locked")
             if len(passes) == 3:
-                self.host._stop.set()                    # a stop request still ends it
+                self.host._tenure.stop.set()             # a stop request still ends it
             return Step(WAIT)
 
         with patch.object(self.host, "tick", side_effect=tick):
             with self.assertLogs("jenbina.heartbeat", level="ERROR") as logs:
-                self.host._heart_loop()
+                self.host._heart_loop(tenure)
         self.assertEqual(len(passes), 3)
         self.assertIn("Traceback", "\n".join(logs.output))
 
     def test_a_lost_lease_still_ends_the_heart(self):
         self.host.config = RhythmConfig(loop_period_seconds=0)
+        tenure = self.host._tenure
         passes = []
 
         def tick():
@@ -956,7 +961,7 @@ class TestHeartLoop(HostCase):
 
         with patch.object(self.host, "tick", side_effect=tick):
             with self.assertLogs("jenbina.heartbeat", level="ERROR"):
-                self.host._heart_loop()
+                self.host._heart_loop(tenure)
         self.assertEqual(len(passes), 1)
         self.assertFalse(self.host.hosting)
 
@@ -1097,3 +1102,247 @@ class TestUnreadableState(HostCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MOMENT_PULSE = "jenbina-moment-pulse"
+
+
+class BlockedCall:
+    """A call that stops where it is until the test lets it go on."""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def here(self):
+        self.entered.set()
+        if not self.release.wait(10):
+            raise AssertionError("never released")
+
+
+class TestOnePassAtATime(HostCase):
+    """One pass at a time, and everything that can outlive a tenure is tied to it."""
+
+    def in_the_background(self, work):
+        result = []
+        thread = threading.Thread(target=lambda: result.append(work()), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        return thread, result
+
+    def moment_threads(self):
+        return [t for t in threading.enumerate() if t.name == MOMENT_PULSE and t.is_alive()]
+
+    def blocked_beat(self, before=None, after=None):
+        """An iteration that waits with her mind let go."""
+        blocked = BlockedCall()
+        self.addCleanup(blocked.release.set)
+
+        def iteration(**kwargs):
+            if before:
+                before(kwargs)
+            with kwargs["context"]["waiting"]():
+                blocked.here()
+            if after:
+                after(kwargs)
+            return self.iteration(**kwargs)
+
+        self.host.iteration_fn = iteration
+        return blocked
+
+    def take_over(self):
+        self.store.release_lease(self.host.owner)
+        self.assertTrue(self.store.acquire_lease("other:1:zz", self.now, STALE).acquired)
+
+    def test_a_second_pass_does_nothing_while_one_is_running(self):
+        def ask(kwargs):
+            self.host._look_back_asked = ("2026-11-14", self.now)     # the running pass asks to look back
+
+        blocked = self.blocked_beat(before=ask)
+        with patch.object(self.host.autobiography, "pending_day", return_value=MagicMock()), \
+                patch("core.heartbeat.host.look_back", return_value=None) as looked:
+            first, _ = self.in_the_background(self.host.tick)
+            self.assertTrue(blocked.entered.wait(10))
+            self.assertEqual(self.host.tick(), Step(WAIT, "busy"))
+            self.assertEqual(self.host.step_once(), "busy")
+            looked.assert_not_called()                                # it was not theirs to do
+            blocked.release.set()
+            first.join(10)
+            looked.assert_called_once()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_host_does_not_start_again_until_its_old_pass_has_ended(self):
+        def old_work(kwargs):
+            kwargs["context"]["event_log"].record(TimelineEvent("thought", "OLD BEAT", {}, self.now))
+            self.next_result(action_decision={"chosen_action": "OLD ACTION"})
+
+        blocked = self.blocked_beat(after=old_work)
+        first_owner = self.host.owner
+        thread, _ = self.in_the_background(self.host.tick)
+        self.assertTrue(blocked.entered.wait(10))
+        self.host.stop(patience=0)
+        self.assertFalse(self.host.start(threads=False))
+        self.assertFalse(self.host.hosting)
+        blocked.release.set()
+        thread.join(10)
+        self.assertTrue(self.host.start(threads=False))
+        self.assertNotEqual(self.host.owner, first_owner)
+        self.assertNotIn("OLD ACTION", json.dumps(self.store.load_state()[1]))
+        self.assertNotIn("OLD ACTION", json.dumps(self.host.situation.to_dict()))
+        self.assertNotIn("OLD BEAT", [e["title"] for e in self.store.get_events()])
+
+    def test_a_beat_keeps_the_identity_it_began_with(self):
+        self.host.step_once()
+        old = self.calls[-1]["context"]["still_hosting"]
+        self.assertTrue(old())
+        self.host.stop()
+        self.assertTrue(self.host.start(threads=False))
+        self.assertTrue(self.host.hosting)
+        self.assertFalse(old())
+
+    def test_a_beat_learns_of_a_takeover_without_waiting_for_the_pulse(self):
+        self.host.step_once()
+        still_hosting = self.calls[-1]["context"]["still_hosting"]
+        self.take_over()
+        self.assertFalse(still_hosting())
+        self.assertFalse(self.host.hosting)
+
+    def test_one_moment_without_threads_renews_the_lease_while_it_runs(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0.01)
+        renewed = threading.Semaphore(0)
+        renew = self.store.renew_lease
+
+        def counted(owner, now):
+            done = renew(owner, now)
+            renewed.release()
+            return done
+
+        twice = []
+
+        def slow(**kwargs):
+            while renewed.acquire(blocking=False):                    # only what is renewed from here on
+                pass
+            twice.append(renewed.acquire(timeout=5) and renewed.acquire(timeout=5))
+            return self.iteration(**kwargs)
+
+        self.host.iteration_fn = slow
+        with patch.object(self.store, "renew_lease", side_effect=counted):
+            self.assertEqual(self.host.step_once(), "done")
+            self.assertEqual(self.moment_threads(), [])
+            self.assertEqual(self.host.step_once(), "done")
+        self.assertEqual(twice, [True, True])
+        self.assertTrue(self.host.hosting)
+        self.assertEqual(self.moment_threads(), [])
+
+    def test_a_stop_during_such_a_moment_ends_it(self):
+        self.host.config = RhythmConfig(loop_period_seconds=0.01)
+        blocked = self.blocked_beat()
+        thread, _ = self.in_the_background(self.host.step_once)
+        self.assertTrue(blocked.entered.wait(10))
+        pulsing = self.moment_threads()
+        self.assertEqual(len(pulsing), 1)
+        self.host.stop(patience=0)
+        pulsing[0].join(5)
+        self.assertFalse(pulsing[0].is_alive())                       # ended while the beat still waits
+        blocked.release.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(self.host.hosting)
+        self.assertEqual(self.store.lease_owner(), "")
+
+    def test_an_old_pulse_cannot_stop_the_next_tenure(self):
+        old_owner = self.host.owner
+        blocked = BlockedCall()
+        self.addCleanup(blocked.release.set)
+        renew = self.store.renew_lease
+
+        def renew_lease(owner, now):
+            if owner == old_owner and not blocked.entered.is_set():
+                blocked.here()
+                return False
+            return renew(owner, now)
+
+        beaten = threading.Semaphore(0)
+
+        def beat(**kwargs):
+            result = self.iteration(**kwargs)
+            beaten.release()
+            return result
+
+        with patch.object(self.store, "renew_lease", side_effect=renew_lease):
+            old, answered = self.in_the_background(self.host.pulse)
+            self.assertTrue(blocked.entered.wait(10))
+            self.host.stop(patience=0)
+            self.host.config = RhythmConfig(loop_period_seconds=0.01)
+            self.host.iteration_fn = beat
+            self.assertTrue(self.host.start())                        # with a heart of its own
+            blocked.release.set()
+            old.join(10)
+            self.assertEqual(answered, [False])
+            self.assertTrue(self.host.hosting)
+            while beaten.acquire(blocking=False):
+                pass
+            self.advance(minutes=15)
+            self.assertTrue(beaten.acquire(timeout=5))                # and it beats
+            self.host.stop()
+
+
+class TestAbandonedBeat(HostCase):
+    """The real runner, with ScriptedLLM and a fake Minecraft world."""
+
+    def run_a_beat(self, take_over: bool):
+        import core.simulation_runner as runner
+        from core.cognition.meta_cognition import MetaCognitiveSystem
+        from core.environment.minecraft import MinecraftWorld
+        from core.evaluation.scripted_llm import ScriptedLLM
+
+        sys.path.append(os.path.dirname(__file__))
+        from test_minecraft_world import FakeBridge
+
+        self.host.stop()
+        llm, bridge = ScriptedLLM(), FakeBridge()
+        host = self.make_host(
+            iteration_fn=runner.run_single_iteration_headless, owner="test:2:bb",
+            meta_cognitive_system=MetaCognitiveSystem(llm),
+            world_provider=MinecraftWorld(bridge, clock=lambda: self.now))
+        host.llm = host.llm_json_mode = host.insight_llm = llm
+        self.assertTrue(host.start(threads=False))
+        at = {}
+
+        def emotion(**kwargs):
+            if take_over:
+                self.store.release_lease(host.owner)
+                self.assertTrue(self.store.acquire_lease("other:1:zz", self.now, STALE).acquired)
+            at["events"] = [e["id"] for e in self.store.get_events()]
+            at["calls"] = len(bridge.calls)
+            at["state"] = self.store.load_state()
+            return {"joy": 5}
+
+        with patch.object(runner, "analyze_emotion_impact", side_effect=emotion) as analysed, \
+                patch("core.heartbeat.host.choose_outreach_target", return_value=(1, "user:1")), \
+                patch.object(runner, "_check_proactive_triggers", return_value={"why": "lonely"}), \
+                patch.object(runner, "generate_proactive_message", return_value="Hello you") as write, \
+                patch.object(runner, "get_llm"), \
+                patch.object(self.user_db, "store_message") as sent:
+            host.tick()
+        analysed.assert_called_once()
+        return host, bridge, at, write, sent
+
+    def test_an_abandoned_beat_leaves_nothing_behind(self):
+        host, bridge, at, write, sent = self.run_a_beat(take_over=True)
+        self.assertEqual([e["id"] for e in self.store.get_events()], at["events"])
+        write.assert_not_called()
+        sent.assert_not_called()
+        self.assertNotIn("user:1", host.person.conversations)
+        self.assertEqual(self.store.load_state(), at["state"])
+        self.assertNotIn("end", bridge.calls[at["calls"]:])
+        self.assertFalse(host.hosting)
+        self.assertEqual(self.store.lease_owner(), "other:1:zz")
+
+    def test_the_same_beat_left_alone_writes_and_sends(self):
+        host, bridge, at, write, sent = self.run_a_beat(take_over=False)
+        self.assertGreater(len(self.store.get_events()), len(at["events"]))
+        write.assert_called_once()
+        sent.assert_called_once()
+        self.assertEqual([m.content for m in host.person.conversations["user:1"].messages], ["Hello you"])
+        self.assertNotEqual(self.store.load_state(), at["state"])
