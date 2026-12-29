@@ -8,7 +8,8 @@ are stopped, and the ones somebody else started are left alone.
 A third process is optional: the inhabitants, an unmodified Mindcraft checkout
 that plays the others who live in her world. It is started once the server
 answers, watched while it runs, and stopped first. Without it she lives alone
-and nothing else changes.
+and nothing else changes. They are stopped as a whole: Mindcraft's main process
+starts one process per character, and all of them belong to one process group.
 
 Nothing is downloaded and the Minecraft EULA is never accepted here: setting
 the world up stays a step its owner takes with ``minecraft/setup_server.sh``
@@ -18,10 +19,12 @@ and ``minecraft/setup_inhabitants.sh``.
 from __future__ import annotations
 
 import atexit
+import fcntl
 import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -31,6 +34,7 @@ from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
 from .bridge_client import MinecraftBridge, WorldUnavailable
+from .inhabitant_files import _write_whole
 
 logger = logging.getLogger("jenbina.minecraft")
 
@@ -50,10 +54,16 @@ BRIDGE_HINT = "Run `npm install` in minecraft/bridge once (see minecraft/README.
 DEFAULT_MINDSERVER_PORT = 3011
 INHABITANTS_HINT = "Run ./minecraft/setup_inhabitants.sh once (see minecraft/README.md)."
 INHABITANTS_LOG = "inhabitants.log"
+# Which process group they are: ``{"pgid": number or null}``.
+INHABITANTS_RUN_FILE = "inhabitants-run.json"
 # Started again no sooner than this after the last start, so a crash on
 # start-up cannot become a loop.
 INHABITANTS_RETRY_SECONDS = 600.0
 INHABITANTS_STOP_SECONDS = 10.0
+# How long after SIGKILL, and how often it is looked whether they are gone.
+INHABITANTS_KILL_SECONDS = 5.0
+GONE_POLL_SECONDS = 0.1
+STOPPED_MESSAGE = "Her Minecraft world was stopped."
 # Their bill is bounded here, whatever they decide to do: more LLM calls than
 # this in an hour and they are stopped until her mind is started again. A day
 # of talks with her is far below it.
@@ -147,6 +157,7 @@ class WorldLauncher:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         watch_seconds: float | None = WATCH_SECONDS,
+        killpg: Callable[[int, int], None] | None = None,
     ):
         self.root = Path(root)
         self.bridge = bridge
@@ -156,10 +167,21 @@ class WorldLauncher:
         self._which = which
         self._sleep = sleep
         self._clock = clock
-        self._lock = threading.Lock()
+        # ``None``: ``os.killpg``, looked up when it is needed.
+        self._killpg = killpg
+        # Held for every start, check and stop of the inhabitants from beginning
+        # to end, and always taken before ``_lock``. Both can be re-entered,
+        # because a signal handler that stops her world runs on the thread it
+        # interrupted.
+        self._company_lock = threading.RLock()
+        self._lock = threading.RLock()
+        # Stopped stays stopped: set by ``stop``, cleared only by ``start``.
+        self._closed = False
         self._server: subprocess.Popen | None = None
         self._bridge: subprocess.Popen | None = None
         self._inhabitants: subprocess.Popen | None = None
+        # Their process group, remembered until nobody of it is left.
+        self._group: int | None = None
         self._inhabitants_started: float | None = None
         self._inhabitants_stopped_for_good = False
         # Where in their log the counting has got to; ``None`` until they are
@@ -230,14 +252,14 @@ class WorldLauncher:
         return handle
 
     def _launch(self, command: list[str], log_name: str, env: dict,
-                cwd: Path | None = None) -> subprocess.Popen:
+                cwd: Path | None = None, output=None) -> subprocess.Popen:
         if not self._atexit:
             # A crash on the way out must not leave a server running for nobody.
             atexit.register(self.stop)
             self._atexit = True
         return self._spawn(
             command, cwd=str(cwd or self.root), env=env, stdin=subprocess.DEVNULL,
-            stdout=self._open_log(log_name), stderr=subprocess.STDOUT,
+            stdout=output if output is not None else self._open_log(log_name), stderr=subprocess.STDOUT,
             # Its own session: Ctrl-C reaches her mind first, which logs her
             # out and then stops these in order.
             start_new_session=True,
@@ -252,44 +274,61 @@ class WorldLauncher:
 
         Returns as soon as they are launched, not when they are ready; see
         ``ensure_ready``. Raises ``WorldUnavailable`` when something they need
-        is missing, with what to do about it.
+        is missing, with what to do about it. Only this undoes ``stop``.
         """
         with self._lock:
-            if self._exited(self._server):
-                self._server = None
-            if self._exited(self._bridge):
-                self._bridge = None
-            need_server = (self._server is None and is_local(self.server_host)
-                           and not self.server_running())
-            need_bridge = self._bridge is None and not self.bridge_running()
-            problems = (self._server_problems() if need_server else []) + \
-                       (self._bridge_problems() if need_bridge else [])
-            if problems:
-                raise WorldUnavailable(" ".join(problems))
-            if need_server:
-                logger.info("Starting her Minecraft server on port %s.", self.server_port)
-                self._server = self._launch(
-                    [str(self.root / "minecraft" / "run_server.sh")], "server.log", dict(self.env))
-            if need_bridge:
-                logger.info("Starting the bridge on port %s.", self.bridge_port)
-                env = dict(self.env)
-                env.setdefault("MC_PORT", str(self.server_port))
-                env["BRIDGE_PORT"] = str(self.bridge_port)
-                self._bridge = self._launch(
-                    ["node", str(self.bridge_dir / "bridge.js")], "bridge.log", env)
+            self._closed = False
+            self._start_world()
+
+    def _refuse_when_closed(self) -> None:
+        if self._closed:
+            raise WorldUnavailable(STOPPED_MESSAGE)
+
+    def _start_world(self) -> None:
+        """``start`` without reopening a stopped world. With ``_lock`` held."""
+        self._refuse_when_closed()
+        if self._exited(self._server):
+            self._server = None
+        if self._exited(self._bridge):
+            self._bridge = None
+        need_server = (self._server is None and is_local(self.server_host)
+                       and not self.server_running())
+        need_bridge = self._bridge is None and not self.bridge_running()
+        problems = (self._server_problems() if need_server else []) + \
+                   (self._bridge_problems() if need_bridge else [])
+        if problems:
+            raise WorldUnavailable(" ".join(problems))
+        if need_server:
+            self._refuse_when_closed()     # a stop may have come while it was looked
+            logger.info("Starting her Minecraft server on port %s.", self.server_port)
+            self._server = self._launch(
+                [str(self.root / "minecraft" / "run_server.sh")], "server.log", dict(self.env))
+        if need_bridge:
+            self._refuse_when_closed()
+            logger.info("Starting the bridge on port %s.", self.bridge_port)
+            env = dict(self.env)
+            env.setdefault("MC_PORT", str(self.server_port))
+            env["BRIDGE_PORT"] = str(self.bridge_port)
+            self._bridge = self._launch(
+                ["node", str(self.bridge_dir / "bridge.js")], "bridge.log", env)
 
     def ensure_ready(self, timeout: float = READY_TIMEOUT_SECONDS) -> None:
         """Start what is missing and wait until the world can be joined.
 
         Costs two quick local checks when everything is already up. Raises
-        ``WorldUnavailable`` if the world is not ready within ``timeout``.
+        ``WorldUnavailable`` if the world is not ready within ``timeout``, or
+        was stopped.
         """
+        self._refuse_when_closed()
         if self.bridge_running() and (not is_local(self.server_host) or self.server_running()):
             self._look_after_inhabitants()
+            self._refuse_when_closed()
             return
-        self.start()
+        with self._lock:
+            self._start_world()
         deadline = self._clock() + timeout
         while True:
+            self._refuse_when_closed()
             if self._exited(self._server):
                 raise WorldUnavailable(
                     "Her Minecraft server stopped while starting; see minecraft/logs/server.log.")
@@ -299,6 +338,7 @@ class WorldLauncher:
             if (not is_local(self.server_host) or self.server_running()) and self.bridge_running():
                 # They are not waited for: she can look at once, and sees them when they arrive.
                 self._look_after_inhabitants()
+                self._refuse_when_closed()
                 return
             if self._clock() >= deadline:
                 raise WorldUnavailable("Her Minecraft world is still starting.")
@@ -318,10 +358,10 @@ class WorldLauncher:
         """Something answers on Mindcraft's own port (it binds ``localhost`` only)."""
         return self._is_port_open("localhost", self.mindserver_port)
 
-    def _say_once(self, key: str, message: str) -> None:
+    def _say_once(self, key: str, message: str, level: int = logging.INFO) -> None:
         if key not in self._said:
             self._said.add(key)
-            logger.info(message)
+            logger.log(level, message)
 
     def _inhabitant_node(self) -> str | None:
         if self.env.get("MINDCRAFT_NODE"):
@@ -337,27 +377,38 @@ class WorldLauncher:
         missing she simply lives alone; what is missing is logged once.
         """
         try:
-            with self._lock:
+            with self._company_lock:
                 return self._start_inhabitants()
         except Exception:
             logger.exception("Could not start the inhabitants of her Minecraft world.")
             return False
 
     def _start_inhabitants(self) -> bool:
-        if self.env.get("JENBINA_MINECRAFT_INHABITANTS", "1") == "0":
+        """With ``_company_lock`` held."""
+        if self._closed or self.env.get("JENBINA_MINECRAFT_INHABITANTS", "1") == "0":
             return False
         if self._inhabitants_stopped_for_good or not is_local(self.server_host):
             return False
-        if self._inhabitants is not None:
-            if self._inhabitants.poll() is None:
+        if self._group is not None:
+            if self._inhabitants is not None and self._inhabitants.poll() is None:
                 return False
-            self._inhabitants = None
-            logger.warning("The inhabitants of her world stopped; see minecraft/logs/%s.", INHABITANTS_LOG)
+            if not self._end_remains():
+                return False
         if not self.server_running():
             return False
         if not self.inhabitants_set_up():
             self._say_once("setup", f"She lives alone in her world: Mindcraft is not set up. {INHABITANTS_HINT}")
             return False
+        # Before anything else: whoever an earlier run left behind is ended.
+        output = self._take_log()
+        if output is None:
+            return False
+        try:
+            return self._launch_inhabitants(output)
+        finally:
+            output.close()      # theirs now: whoever of them lives holds the lock
+
+    def _launch_inhabitants(self, output) -> bool:
         if not self.env.get("OPENAI_API_KEY"):
             self._say_once("key", "She lives alone in her world: the inhabitants need OPENAI_API_KEY "
                                   "in the environment her mind is started with.")
@@ -375,19 +426,127 @@ class WorldLauncher:
         env = {key: self.env[key] for key in INHABITANT_ENV if self.env.get(key)}
         env["SETTINGS_JSON"] = json.dumps(inhabitant_settings(self.server_port, self.mindserver_port))
         profiles = sorted(str(path) for path in self.profiles_dir.glob("*.json"))
-        log = self.log_dir / INHABITANTS_LOG
-        self.log_dir.mkdir(parents=True, exist_ok=True)
         if self._log_offset is None:
             # Only what is printed from their first start on is counted. Later
             # starts go on counting where the last one stopped: a restart does
             # not wipe the hour's bill.
-            self._log_offset = log.stat().st_size if log.exists() else 0
+            self._log_offset = os.fstat(output.fileno()).st_size
+        self._write_run(None)
+        if self._closed:
+            return False
         logger.info("Starting the inhabitants of her world (%s).",
                     ", ".join(Path(profile).stem for profile in profiles))
-        self._inhabitants = self._launch(
-            [node, "main.js", "--profiles", *profiles], INHABITANTS_LOG, env, cwd=self.mindcraft_dir)
-        self._watch(self._inhabitants)
+        process = self._launch(
+            [node, "main.js", "--profiles", *profiles], INHABITANTS_LOG, env,
+            cwd=self.mindcraft_dir, output=output)
+        # Its own session, so the group bears the main process's number.
+        self._inhabitants, self._group = process, process.pid
+        if self._closed:        # stopped from a signal handler while they were starting
+            self._end_inhabitants()
+            return False
+        self._watch(process)
+        self._write_run(process.pid)
         return True
+
+    # -- who of them is alive -------------------------------------------------
+
+    def _take_log(self):
+        """Their log, opened and locked for the next start; ``None`` while any
+        of the last ones may still live.
+
+        Mindcraft's agents inherit its output, so the lock on it lasts as long
+        as one of them does, whatever happened to whoever started them.
+        """
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        handle = open(self.log_dir / INHABITANTS_LOG, "ab")
+        try:
+            if self._lock_log(handle):
+                return handle
+            # Locked, so the group written down still has members and its number
+            # cannot have been given to anyone else.
+            pgid = self._recorded_group()
+            ended = True
+            if pgid is not None:
+                logger.warning("The inhabitants an earlier run left behind are still alive; ending them.")
+                self._group = pgid
+                ended = self._end_inhabitants()
+                if ended and self._lock_log(handle):
+                    return handle
+            if ended:       # one that would not end has been reported already
+                self._say_once("held", "Somebody still writes to minecraft/logs/inhabitants.log and cannot be "
+                                       "ended from here; nobody is started while they live. End them with: "
+                                       'pkill -f "main.js --profiles"', logging.ERROR)
+        except BaseException:
+            handle.close()
+            raise
+        handle.close()
+        return None
+
+    @staticmethod
+    def _lock_log(handle) -> bool:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _write_run(self, pgid: int | None) -> None:
+        _write_whole(self.log_dir / INHABITANTS_RUN_FILE, json.dumps({"pgid": pgid}).encode())
+
+    def _recorded_group(self) -> int | None:
+        """The group written down at the last start, if it is one to signal."""
+        try:
+            pgid = json.loads((self.log_dir / INHABITANTS_RUN_FILE).read_bytes())["pgid"]
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return None
+        # 0 and 1 stand for more than one group, and ours is never theirs.
+        if type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp():
+            return None
+        return pgid
+
+    def _end_remains(self) -> bool:
+        """End what is left of a start whose main process is gone."""
+        if self._inhabitants is not None and self._inhabitants.poll() is not None:
+            logger.warning("The inhabitants of her world stopped; see minecraft/logs/%s.", INHABITANTS_LOG)
+        return self._end_inhabitants()
+
+    def _end_inhabitants(self) -> bool:
+        """End every process of their group. ``True`` when nobody of it is left.
+
+        With ``_company_lock`` held. The group stays remembered until it is gone.
+        """
+        pgid, process = self._group, self._inhabitants
+        if pgid is None:
+            return True
+        killpg = self._killpg or os.killpg
+
+        def send(sig: int) -> bool:
+            """Signal the group; ``False`` when nobody of it is left."""
+            try:
+                killpg(pgid, sig)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                pass        # macOS says this of processes that ended and were not collected
+            return True
+
+        for sig, patience in ((signal.SIGTERM, INHABITANTS_STOP_SECONDS),
+                              (signal.SIGKILL, INHABITANTS_KILL_SECONDS)):
+            alive = send(sig)
+            deadline = self._clock() + patience
+            while alive:
+                if process is not None:
+                    process.poll()      # collect the main process, or it counts as a member
+                alive = send(0)
+                if not alive or self._clock() >= deadline:
+                    break
+                self._sleep(GONE_POLL_SECONDS)
+            if not alive:
+                self._group = self._inhabitants = None
+                return True
+        logger.error("Some of the inhabitants of her world could not be ended (process group %d); "
+                     "nobody is started while they live.", pgid)
+        return False
 
     def _watch(self, process) -> None:
         """Check on this start of the inhabitants every so often.
@@ -433,44 +592,52 @@ class WorldLauncher:
         Never raises.
         """
         try:
-            with self._lock:
-                if self._log_offset is None:
-                    return          # never started here: nothing to count
-                process = self._inhabitants
-                alive = process is not None and process.poll() is None
-                # Read even when they have just died: what they printed on the
-                # way out still counts toward the hour.
-                printed = self._new_log_lines()
-                now = self._clock()
-                self._llm_calls = [at for at in self._llm_calls if now - at < 3600.0]
-                lines = (printed or b"").splitlines()
-                self._llm_calls.extend([now] * sum(line.startswith(LLM_CALL_MARK) for line in lines))
-                dropped = any(line.startswith(DROPPED_MARK) for line in lines)
-                too_many = len(self._llm_calls) > INHABITANT_CALLS_PER_HOUR
-                # Unwatched, nothing would bound what they spend.
-                unwatched = printed is None and alive
-                newly_stopped = (too_many or unwatched) and not self._inhabitants_stopped_for_good
-                if too_many or unwatched:
-                    self._inhabitants_stopped_for_good = True
-                if alive and (too_many or unwatched or dropped):
-                    self._inhabitants = None
-                else:
-                    process = None
+            with self._company_lock:
+                self._check_inhabitants()
+        except Exception:
+            logger.exception("Could not check on the inhabitants of her Minecraft world.")
+
+    def _check_inhabitants(self) -> bool:
+        """With ``_company_lock`` held. ``False`` when some could not be ended."""
+        alive = self._inhabitants is not None and self._inhabitants.poll() is None
+        stop = False
+        if self._log_offset is not None:        # else never started here: nothing to count
+            # Read even when they have just died: what they printed on the
+            # way out still counts toward the hour.
+            printed = self._new_log_lines()
+            now = self._clock()
+            self._llm_calls = [at for at in self._llm_calls if now - at < 3600.0]
+            lines = (printed or b"").splitlines()
+            self._llm_calls.extend([now] * sum(line.startswith(LLM_CALL_MARK) for line in lines))
+            dropped = any(line.startswith(DROPPED_MARK) for line in lines)
+            too_many = len(self._llm_calls) > INHABITANT_CALLS_PER_HOUR
+            # Unwatched, nothing would bound what they spend.
+            unwatched = printed is None and alive
+            newly_stopped = (too_many or unwatched) and not self._inhabitants_stopped_for_good
+            if too_many or unwatched:
+                self._inhabitants_stopped_for_good = True
             if newly_stopped:
                 logger.error(
                     "The inhabitants of her world %s and were stopped. "
                     "They stay stopped until her mind is started again; see minecraft/logs/%s.",
                     f"made more than {INHABITANT_CALLS_PER_HOUR} LLM calls in an hour" if too_many
                     else "can no longer be watched (their log cannot be read)", INHABITANTS_LOG)
-            elif process is not None:
+            elif alive and dropped:
                 logger.warning("An inhabitant dropped out of her world; they will all be started again.")
-            self._end(process, INHABITANTS_STOP_SECONDS)
-        except Exception:
-            logger.exception("Could not check on the inhabitants of her Minecraft world.")
+            stop = too_many or unwatched or dropped
+        if self._group is None:
+            return True
+        if not alive:
+            return self._end_remains()
+        return self._end_inhabitants() if stop else True
 
     def _look_after_inhabitants(self) -> None:
-        self.check_inhabitants()
-        self.start_inhabitants()
+        with self._company_lock:
+            try:
+                if self._check_inhabitants():
+                    self._start_inhabitants()
+            except Exception:
+                logger.exception("Could not look after the inhabitants of her Minecraft world.")
 
     # -- stopping -----------------------------------------------------------
 
@@ -489,19 +656,28 @@ class WorldLauncher:
             logger.exception("Could not stop a process of her Minecraft world.")
 
     def stop(self) -> None:
-        """Stop the processes started here. Never raises; safe to call twice."""
-        with self._lock:
-            bridge, server, inhabitants = self._bridge, self._server, self._inhabitants
-            self._bridge = self._server = self._inhabitants = None
-            # A stop that was asked for is not a crash: they may start again at once.
-            self._inhabitants_started = None
-            logs, self._logs = self._logs, []
-            self._watch_stop.set()
-        if bridge is not None or server is not None or inhabitants is not None:
-            logger.info("Stopping her Minecraft world.")
+        """Stop the processes started here. Never raises; safe to call twice.
+
+        Nothing is started afterwards, also not by work already under way,
+        until ``start`` is called again.
+        """
+        self._closed = True
         # The inhabitants first, then the bridge, so everyone has left before
-        # the world closes.
-        self._end(inhabitants, INHABITANTS_STOP_SECONDS)
+        # the world closes. Taking their lock waits for a start in progress.
+        with self._company_lock:
+            with self._lock:
+                bridge, server = self._bridge, self._server
+                self._bridge = self._server = None
+                # A stop that was asked for is not a crash: they may start again at once.
+                self._inhabitants_started = None
+                logs, self._logs = self._logs, []
+                self._watch_stop.set()
+            if bridge is not None or server is not None or self._group is not None:
+                logger.info("Stopping her Minecraft world.")
+            try:
+                self._end_inhabitants()
+            except Exception:
+                logger.exception("Could not stop the inhabitants of her Minecraft world.")
         self._end(bridge, BRIDGE_STOP_SECONDS)
         self._end(server, SERVER_STOP_SECONDS)
         for handle in logs:

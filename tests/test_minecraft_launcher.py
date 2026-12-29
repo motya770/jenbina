@@ -1,23 +1,71 @@
 #!/usr/bin/env python3
 """Tests for the launcher that starts and stops her Minecraft world's
-processes. Nothing here starts a real process or opens a real port."""
+processes. Nothing here opens a real port, and the only real processes are two
+that one test starts itself, to see that a whole group of them ends.
 
+No test may signal a process it did not start: ``os.killpg`` is replaced for
+the whole module, every launcher is given a fake one by ``LauncherCase.launcher``,
+and the fake process numbers are above what a real system can assign."""
+
+import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.environment.minecraft import WorldUnavailable
+from core.environment.minecraft import launcher as launcher_module
 from core.environment.minecraft.launcher import (
     DEFAULT_MINDSERVER_PORT, INHABITANT_CALLS_PER_HOUR, WorldLauncher, inhabitant_settings, is_local,
     server_port,
 )
+
+FIRST_FAKE_PID = 1_000_000_000      # above anything macOS or Linux assigns
+_real_killpg = os.killpg
+
+
+class StrayKill(BaseException):
+    """Not an ``Exception``, so that no ``except`` in the launcher swallows it."""
+
+
+def _no_killpg(pgid, sig):
+    raise StrayKill(f"a test tried to send signal {sig} to process group {pgid}")
+
+
+def setUpModule():
+    os.killpg = _no_killpg
+
+
+def tearDownModule():
+    os.killpg = _real_killpg
+
+
+class Gate:
+    """Holds one call made off the main thread until the test lets it go."""
+
+    def __init__(self):
+        self.reached = threading.Event()
+        self.go = threading.Event()
+        self.used = False
+
+    def once(self, function):
+        def held(*args, **kwargs):
+            if not self.used and threading.current_thread() is not threading.main_thread():
+                self.used = True
+                self.reached.set()
+                self.go.wait(5)
+            return function(*args, **kwargs)
+        return held
 
 
 class FakeProcess:
@@ -91,15 +139,33 @@ class LauncherCase(unittest.TestCase):
         self.time += seconds
         self.on_sleep()
 
-    def launcher(self, env=None):
-        launcher = WorldLauncher(
-            self.root, self.bridge, env=env or {},
-            spawn=self.spawn, is_port_open=self.port_open,
+    def launcher(self, env=None, **changes):
+        options = dict(
+            env=env or {}, spawn=self.spawn, is_port_open=self.port_open,
             which=lambda name: f"/usr/bin/{name}" if name in self.installed else None,
-            sleep=self.sleep, clock=lambda: self.time, watch_seconds=None,
+            sleep=self.sleep, clock=lambda: self.time, watch_seconds=None, killpg=self.killpg,
         )
+        options.update(changes)
+        launcher = WorldLauncher(self.root, self.bridge, **options)
         self.addCleanup(launcher.stop)
         return launcher
+
+    def killpg(self, pgid, sig):
+        _no_killpg(pgid, sig)       # without inhabitants there is no group to signal
+
+    def in_thread(self, function):
+        """Run ``function`` beside the test; returns the thread and what it raised."""
+        errors = []
+
+        def run():
+            try:
+                function()
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, errors
 
     def port_open(self, host, port):
         return self.inhabitants_up if port == DEFAULT_MINDSERVER_PORT else self.server_up
@@ -262,6 +328,21 @@ class TestStop(LauncherCase):
         self.spawned[0].terminate = explode
         launcher.stop()
 
+    def test_work_already_under_way_starts_no_world_after_a_stop(self):
+        launcher = self.launcher()
+        gate = Gate()
+        self.bridge.health = gate.once(self.bridge.health)
+        thread, errors = self.in_thread(launcher.ensure_ready)
+        self.assertTrue(gate.reached.wait(5))
+        launcher.stop()
+        gate.go.set()
+        thread.join(5)
+        self.assertEqual(self.spawned, [])
+        self.assertIsInstance(errors[0], WorldUnavailable)
+        with self.assertRaisesRegex(WorldUnavailable, "was stopped"):
+            launcher.ensure_ready()
+        self.assertEqual(self.spawned, [])
+
     def test_it_can_start_again_after_stopping(self):
         launcher = self.launcher()
         launcher.start()
@@ -298,7 +379,59 @@ class InhabitantsCase(LauncherCase):
         self.mindcraft = self.root / "minecraft" / "mindcraft"
         self.profiles = self.root / "minecraft" / "inhabitants"
         self.log = self.root / "minecraft" / "logs" / "inhabitants.log"
+        self.run_file = self.log.with_name("inhabitants-run.json")
         self.set_up_inhabitants()
+        self.groups: dict[int, set[str]] = {}       # who is alive in each group
+        self.leaders = {}                           # pgid -> its main process
+        self.outputs = {}                           # pgid -> the output the group holds open
+        self.stubborn = False                       # ignores SIGTERM
+        self.immortal = False                       # ignores SIGKILL too
+        self.signals = []                           # all sent, in order, without the probes
+        self.alive_at_start = []                    # groups alive at each start of the inhabitants
+        self.next_pid = FIRST_FAKE_PID
+        self.addCleanup(self.close_outputs)
+
+    def spawn(self, command, **kwargs):
+        process = super().spawn(command, **kwargs)
+        if "main.js" in command:
+            self.alive_at_start.append(sum(bool(members) for members in self.groups.values()))
+            process.pid = self.next_pid
+            self.next_pid += 1
+            self.leaders[process.pid] = process
+            self.groups[process.pid] = {"main", "Mira", "Tobin"}
+            self.outputs[process.pid] = os.dup(kwargs["stdout"].fileno())
+        return process
+
+    def killpg(self, pgid, sig):
+        members = self.groups.get(pgid, set())
+        process = self.leaders.get(pgid)
+        if process is not None and process.returncode is not None:
+            members.discard("main")
+        if not members:
+            self.release(pgid)
+            raise ProcessLookupError(pgid)
+        if not sig:
+            return
+        self.signals.append(sig)
+        if sig == signal.SIGTERM and process not in self.stopped:
+            self.stopped.append(process)
+        if self.immortal or (self.stubborn and sig == signal.SIGTERM):
+            return
+        members.clear()
+        if process.returncode is None:
+            process.returncode = -int(sig)
+        self.release(pgid)
+
+    def release(self, pgid):
+        """The last member is gone: the group no longer holds its output."""
+        if pgid in self.outputs:
+            os.close(self.outputs.pop(pgid))
+            self.inhabitants_up = False
+
+    def close_outputs(self):
+        for handle in self.outputs.values():
+            os.close(handle)
+        self.outputs.clear()
 
     def set_up_inhabitants(self):
         (self.mindcraft / "node_modules").mkdir(parents=True)
@@ -446,10 +579,7 @@ class TestInhabitants(InhabitantsCase):
                 raise FileNotFoundError(command[0])
             return self.spawn(command, **kwargs)
 
-        launcher = WorldLauncher(self.root, self.bridge, env=dict(self.ENV), spawn=broken,
-                                 is_port_open=self.port_open, which=lambda name: f"/usr/bin/{name}",
-                                 sleep=self.sleep, clock=lambda: self.time, watch_seconds=None)
-        self.addCleanup(launcher.stop)
+        launcher = self.launcher(dict(self.ENV), spawn=broken)
         launcher.ensure_ready()
         launcher.ensure_ready()
         self.assertEqual(self.inhabitants(), [])
@@ -464,16 +594,231 @@ class TestInhabitants(InhabitantsCase):
         self.assertEqual([Path(p.command[-1]).name for p in self.stopped],
                          ["tobin.json", "bridge.js", "run_server.sh"])
 
-    def test_they_come_back_with_her_after_a_stop(self):
+    def test_they_come_back_when_her_host_starts_again(self):
         launcher = self.ready()
         launcher.stop()
-        self.time = 5.0
+        self.time = 601.0
+        with self.assertRaises(WorldUnavailable):
+            launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 1)
+        launcher.start()
         launcher.ensure_ready()
         self.assertEqual(len(self.inhabitants()), 2)
 
     def test_a_remote_server_gets_no_inhabitants(self):
         self.ready(env={**self.ENV, "MC_HOST": "10.0.0.5"})
         self.assertEqual(self.inhabitants(), [])
+
+
+class TestStopsAllOfThem(InhabitantsCase):
+    def recorded(self):
+        return json.loads(self.run_file.read_text())
+
+    def test_agents_left_behind_by_a_dead_main_process_are_ended_before_a_new_start(self):
+        launcher = self.ready()
+        first = self.inhabitants()[0]
+        first.returncode = 1                                   # the main process; its two agents live on
+        self.time = 601.0
+        launcher.ensure_ready()
+        self.assertEqual(self.groups[first.pid], set())
+        self.assertEqual(len(self.inhabitants()), 2)
+        self.assertEqual(self.alive_at_start, [0, 0])
+
+    def test_the_watcher_ends_the_agents_a_dead_main_process_left(self):
+        launcher = self.ready()
+        first = self.inhabitants()[0]
+        first.returncode = 1
+        launcher.check_inhabitants()
+        self.assertEqual(self.groups[first.pid], set())
+        self.assertEqual(len(self.inhabitants()), 1)
+
+    def test_one_that_ignores_the_request_is_killed(self):
+        launcher = self.ready()
+        self.stubborn = True
+        launcher.stop()
+        self.assertEqual(self.signals, [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(self.groups[self.inhabitants()[0].pid], set())
+
+    def test_while_one_of_them_cannot_be_ended_nobody_is_started(self):
+        launcher = self.ready()
+        self.immortal = True
+        self.inhabitants()[0].returncode = 1
+        self.time = 601.0
+        with self.assertLogs("jenbina.minecraft", level="ERROR"):
+            launcher.ensure_ready()
+        self.assertEqual(self.signals, [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.immortal = False
+        launcher.ensure_ready()         # once they can be ended, a new start follows
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_the_group_is_written_down_around_each_start(self):
+        written = []
+
+        def spawn(command, **kwargs):
+            written.append(self.recorded())
+            return self.spawn(command, **kwargs)
+
+        self.ready(launcher=self.launcher(dict(self.ENV), spawn=spawn))
+        self.assertEqual(written, [{"pgid": None}])
+        self.assertEqual(self.recorded(), {"pgid": self.inhabitants()[0].pid})
+
+    def test_the_log_is_held_by_them_and_not_by_the_launcher(self):
+        self.ready()
+        self.assertTrue(self.inhabitants()[0].kwargs["stdout"].closed)
+        with open(self.log, "ab") as handle:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.close_outputs()
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_those_a_crashed_launcher_left_are_ended_by_the_next_one(self):
+        for port_answers in (False, True):
+            with self.subTest(port_answers=port_answers):
+                self.ready()                    # dropped without stop()
+                left = self.inhabitants()[-1]
+                self.inhabitants_up = port_answers
+                self.time += 3601.0
+                again = self.ready()
+                self.assertEqual(self.groups[left.pid], set())
+                self.assertIsNot(self.inhabitants()[-1], left)
+                self.assertEqual(set(self.alive_at_start), {0})      # never two groups at once
+                again.stop()
+                self.time += 3601.0
+
+    def test_a_locked_log_without_a_number_is_left_alone(self):
+        self.log.parent.mkdir(parents=True)
+        with open(self.log, "ab") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for text in ('{"pgid": null}', "{", "[]", '{"pgid": 0}', '{"pgid": 1}', '{"pgid": -7}',
+                         '{"pgid": true}', '{"pgid": "1000000000"}', json.dumps({"pgid": os.getpgrp()})):
+                with self.subTest(text=text):
+                    self.run_file.write_text(text)
+                    asked = []
+                    launcher = self.launcher(dict(self.ENV), killpg=lambda *args: asked.append(args))
+                    with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
+                        launcher.ensure_ready()
+                        self.time += 601.0
+                        launcher.ensure_ready()
+                    self.assertEqual((asked, self.inhabitants()), ([], []))
+                    self.assertEqual(len(logs.output), 1)
+
+    def test_a_number_without_a_locked_log_is_old_news(self):
+        self.log.parent.mkdir(parents=True)
+        self.run_file.write_text(json.dumps({"pgid": FIRST_FAKE_PID + 500}))
+        asked = []
+
+        def killpg(pgid, sig):
+            asked.append(pgid)
+            return self.killpg(pgid, sig)
+
+        self.ready(launcher=self.launcher(dict(self.ENV), killpg=killpg))
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.assertEqual(asked, [])
+
+    def test_work_already_under_way_starts_nothing_after_a_stop(self):
+        launcher = self.launcher(dict(self.ENV))
+        gate = Gate()
+        self.bridge.health = gate.once(self.bridge.health)
+        thread, errors = self.in_thread(launcher.ensure_ready)
+        self.assertTrue(gate.reached.wait(5))
+        launcher.stop()
+        gate.go.set()
+        thread.join(5)
+        self.assertIsInstance(errors[0], WorldUnavailable)
+        self.assertFalse(launcher.start_inhabitants())
+        self.assertEqual(self.spawned, [])
+
+    def test_a_watcher_under_way_starts_nothing_after_a_stop(self):
+        launcher = self.launcher(dict(self.ENV), watch_seconds=0.01)
+        gate = Gate()
+        launcher.check_inhabitants = gate.once(launcher.check_inhabitants)
+        launcher.ensure_ready()
+        self.assertTrue(gate.reached.wait(5))
+        watcher = launcher._watcher
+        launcher.stop()
+        gate.go.set()
+        watcher.join(5)
+        self.assertFalse(watcher.is_alive())
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(self.groups[self.inhabitants()[0].pid], set())
+
+    def test_a_stop_waits_for_a_start_in_progress_and_ends_what_it_started(self):
+        gate = Gate()
+        launcher = self.launcher(dict(self.ENV), spawn=gate.once(self.spawn))
+        starting, _ = self.in_thread(launcher.ensure_ready)
+        self.assertTrue(gate.reached.wait(5))
+        stopping, _ = self.in_thread(launcher.stop)
+        stopping.join(0.2)
+        self.assertTrue(stopping.is_alive())
+        gate.go.set()
+        starting.join(5)
+        stopping.join(5)
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.assertEqual(self.groups[self.inhabitants()[0].pid], set())
+
+    def test_a_stop_in_the_middle_of_a_start_on_the_same_thread_leaves_nobody(self):
+        # A signal handler runs on the thread it interrupts.
+        def spawn(command, **kwargs):
+            launcher.stop()
+            return self.spawn(command, **kwargs)
+
+        launcher = self.launcher(dict(self.ENV), spawn=spawn)
+        with self.assertRaises(WorldUnavailable):
+            launcher.ensure_ready()
+        self.assertEqual(self.groups[self.inhabitants()[0].pid], set())
+
+
+class TestRealGroup(unittest.TestCase):
+    """Real processes, started here and only signalled here."""
+
+    PARENT = textwrap.dedent("""
+        import subprocess, sys, time
+        child = "\\n".join([
+            "import os, signal, time",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            "print(os.getpid(), flush=True)",
+            "time.sleep(60)",
+        ])
+        subprocess.Popen([sys.executable, "-c", child])
+        time.sleep(60)
+    """)
+
+    def test_a_child_that_ignores_sigterm_is_gone_too(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        process = subprocess.Popen([sys.executable, "-c", self.PARENT], stdout=subprocess.PIPE,
+                                   start_new_session=True)
+        gone = []
+
+        def cleanup():
+            if not gone:        # still ours: a group that is known to be gone is not signalled
+                try:
+                    _real_killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            process.wait(5)
+            process.stdout.close()
+
+        self.addCleanup(cleanup)
+        child = int(process.stdout.readline())      # printed once it ignores SIGTERM
+        launcher = WorldLauncher(Path(temporary.name), FakeBridge(), env={}, killpg=_real_killpg)
+        launcher._inhabitants, launcher._group = process, process.pid
+        with patch.object(launcher_module, "INHABITANTS_STOP_SECONDS", 1):
+            self.assertTrue(launcher._end_inhabitants())
+
+        def exists():
+            try:
+                os.kill(child, 0)       # a look, not a signal
+            except ProcessLookupError:
+                return False
+            return True
+
+        deadline = time.monotonic() + 5
+        while exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(exists())
+        gone.append(True)
 
 
 class TestInhabitantsWatch(InhabitantsCase):
@@ -531,7 +876,8 @@ class TestInhabitantsWatch(InhabitantsCase):
         self.assertEqual(len(self.inhabitants()), 2)
         self.say_in_log(self.CALL * 16)
         launcher.check_inhabitants()
-        self.assertEqual(self.stopped, [self.inhabitants()[1]])
+        # The first one's agents were ended before the second start, the second now.
+        self.assertEqual(self.stopped, self.inhabitants())
         self.time = 9000.0
         launcher.ensure_ready()
         self.assertEqual(len(self.inhabitants()), 2)
@@ -569,11 +915,7 @@ class TestInhabitantsWatcher(InhabitantsCase):
     CALL = TestInhabitantsWatch.CALL
 
     def watched(self):
-        launcher = WorldLauncher(
-            self.root, self.bridge, env=dict(self.ENV), spawn=self.spawn, is_port_open=self.port_open,
-            which=lambda name: f"/usr/bin/{name}", sleep=self.sleep, clock=lambda: self.time,
-            watch_seconds=0.01)
-        self.addCleanup(launcher.stop)
+        launcher = self.launcher(dict(self.ENV), watch_seconds=0.01)
         launcher.ensure_ready()
         return launcher
 
@@ -590,10 +932,10 @@ class TestInhabitantsWatcher(InhabitantsCase):
 
     def test_each_start_has_its_own_watcher(self):
         launcher = self.watched()
-        launcher.stop()
-        launcher.ensure_ready()
-        launcher.stop()
-        launcher.ensure_ready()
+        for _ in range(2):
+            launcher.stop()
+            launcher.start()
+            launcher.ensure_ready()
         self.assertEqual(len(self.inhabitants()), 3)
         self.stopped.clear()
         self.say_in_log(self.CALL * 61)
