@@ -100,9 +100,10 @@ accepted, or the bridge's packages are missing, her mind says which step
 above is missing and starts nothing.
 
 If her mind is killed outright, the server, the bridge and the inhabitants it
-started keep running. The next start finds them, uses them, and leaves them
-running when it stops; stop them yourself with `pkill -f "main.js --profiles"`,
-`pkill -f bridge.js` and `pkill -f server.jar`.
+started keep running. The next start finds the server and the bridge, uses them,
+and leaves them running when it stops; the inhabitants it ends and starts
+afresh, so that they are limited again. Stop any of them yourself with
+`pkill -f "main.js --profiles"`, `pkill -f bridge.js` and `pkill -f server.jar`.
 
 ## Company
 
@@ -153,9 +154,16 @@ reaches her only as quoted speech; it never chooses her actions.
 **What it costs.** An inhabitant asks its LLM only when it is spoken to: one
 call for each line of hers. Ten idle minutes cost nothing. She begins at most
 twelve talks a day. As a last guard, her mind counts the inhabitants' LLM
-calls from their log and stops them when they make more than 60 in an hour,
-counted across restarts, or when that log can no longer be read; they then
-stay stopped until her mind is started again.
+calls from their log and stops them when they make more than 60 in an hour or
+400 in a day, or when that log can no longer be read. They start again when
+there is room; nothing stops them for good.
+
+This is a soft limit. It counts the calls that write text, when the log is read,
+up to a minute after they were made. The small embedding calls at each start
+(more than a hundred) and during talks do not appear there and are not counted.
+The count is kept in `minecraft/logs/inhabitants-calls.json`, so restarting her
+mind does not reset it, and it goes by the clock on the wall: an hour the
+computer slept through has passed.
 
 **Talking to them yourself.** If you own Minecraft, join `127.0.0.1:25565`
 and whisper: `/msg Mira hello`. They answer in the public chat. With both in
@@ -167,13 +175,30 @@ the world they answer whispers only.
   lives on, and fighting got one of them thrown out of the world.
 - They never write or run code (`allow_insecure_coding` is off, always), never
   start a talk themselves, and are told to refuse a task without an end.
-  Mindcraft cannot switch its endless-goal command off; the hourly limit above
-  is what bounds it. If that limit ever stops them, delete
-  `minecraft/mindcraft/bots/<Name>/memory.json` before the next start so an
-  unfinished goal is not picked up again.
-- If one of them drops out of the world for good, all are started again, no
-  sooner than ten minutes after the last start.
-- Mindcraft keeps each one's own notes in `minecraft/mindcraft/bots/`.
+  Mindcraft cannot switch its endless-goal command off; the limits above are
+  what bound it. When Mindcraft restarts one of them by itself, a standing goal
+  does resume, and can go on within those limits.
+- If one of them drops out of the world for good, all are started again. Two
+  starts are at least ten minutes apart, and the pause doubles up to an hour
+  until they have stayed for an hour.
+- Stopping them ends every one of their processes. Nothing of theirs is started
+  or changed while any of the last ones still lives.
+- A look at the world that misses one of them is logged; after a day it is a
+  warning, once a day.
+
+**What they remember.** Mindcraft keeps each one's own notes in
+`minecraft/mindcraft/bots/<Name>/`. Her mind never changes Mindcraft's code; the
+one thing it writes there is `memory.json`, and only while none of them is
+running. Before each start a saved standing goal is cleared, so a runaway one is
+not picked up again; the memory and the messages stay. When Mindcraft could not
+sum up its memory and stored its error line instead, the last good memory is put
+back (kept in `minecraft/logs/inhabitants-memory.json`; the last few lines before
+a stop can still be lost). One whose `memory.json` cannot be read is left out,
+with an error in the log, until it is repaired or removed; the other still comes.
+
+Mindcraft that you started yourself is used as it is. It is not limited, which
+her mind logs as a warning.
+
 - Its control page listens on `localhost:3011` only.
 
 ## Watching her

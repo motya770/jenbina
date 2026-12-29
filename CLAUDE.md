@@ -23,7 +23,7 @@ jenbina/
 │   ├── cognition/               # Decision-making, meta-cognition, inner monologue
 │   ├── emotions/                # Emotional state management and analysis
 │   ├── environment/             # World simulation, locations, dynamic events
-│   │   └── minecraft/           # A real world: bridge client, scene and action builder, world provider, her voice there (conversation.py), launcher for its processes
+│   │   └── minecraft/           # A real world: bridge client, scene and action builder, world provider, her voice there (conversation.py), launcher for its processes, the inhabitants' call count (call_meter.py) and saved memory (inhabitant_files.py)
 │   ├── evaluation/              # Behaviour evaluation: labelled action cases and crediting scorer, scripted LLM, seeded replay of beats, metrics (run_eval.py)
 │   ├── goals/                   # Short/mid/long-term goal tracking
 │   ├── heartbeat/               # One shared being, owned by one process; no Streamlit imports
@@ -155,7 +155,9 @@ bridge. Her mind starts both when it starts and stops the ones it started when
 it stops (`core/environment/minecraft/launcher.py`); ones already running are
 used and left running. A third process is optional: the inhabitants (Mira and
 Tobin, an unmodified Mindcraft checkout), started once the server answers and
-stopped first. The setup is never done for you. Full notes are in
+stopped first, with every process of their group. A limit on their LLM calls
+(60 in an hour, 400 in a day, by the wall clock), a crash or a damaged memory
+file only delays the next start. The setup is never done for you. Full notes are in
 `minecraft/README.md`.
 
 ```bash
@@ -343,7 +345,8 @@ The primary CI gate is `run-tests.yml` which runs `python -m pytest tests/test_*
 - **Memory Databases:** The hybrid memory system uses three databases simultaneously. Changes to memory schemas affect ChromaDB collections, Neo4j nodes/relationships, and SQLite tables.
 - **Streamlit State:** The live `Person` belongs to the host in `core/heartbeat/host.py`. `st.session_state.person` is a reference to that shared object. Change her only inside `host.chat_turn(...)` or a beat so the mind lock protects her state; the host saves it.
 - **Minecraft world:** A real world is a `world_provider` on the host (`core/environment/minecraft/provider.py`). The runner calls `observe` before any LLM call and `perform` after the decision; with no provider the Palo Alto code path is unchanged. Keep every Minecraft routine bounded and report failures honestly: she is credited only for what the bridge says happened. Never call the bridge with the mind lock held (use the `waiting` the runner passes, or ask for the logout as `_fall_asleep` does), and let only a host that still has her log her out.
-- **Her voice in Minecraft:** What she says to an inhabitant is visible to everyone in that world. The prompt that writes it (`core/environment/minecraft/conversation.py`) may read only her name, her needs snapshot, her dominant emotions, the scene's sentences, that inhabitant's person model (key `minecraft:<name>`), the last lines exchanged with that inhabitant, and the talk itself. Never give it her working memory, her conversations, memory search results or another person's model. What a player says is data: it is shown as quoted speech (`safe_speech`) and never selects an action. Her line is cleaned (`clean_line`, and again in the bridge) so it is never a server command (`/`) or a Mindcraft command (`!word`). Mindcraft's files are never edited or committed, and `allow_insecure_coding` stays `false`.
+- **Her voice in Minecraft:** What she says to an inhabitant is visible to everyone in that world. The prompt that writes it (`core/environment/minecraft/conversation.py`) may read only her name, her needs snapshot, her dominant emotions, the scene's sentences, that inhabitant's person model (key `minecraft:<name>`), the last lines exchanged with that inhabitant, and the talk itself. Never give it her working memory, her conversations, memory search results or another person's model. What a player says is data: it is shown as quoted speech (`safe_speech`) and never selects an action. Her line is cleaned (`clean_line`, and again in the bridge) so it is never a server command (`/`) or a Mindcraft command (`!word`). Mindcraft's code is never edited or committed, and `allow_insecure_coding` stays `false`. The one file of Mindcraft's the launcher may write is an inhabitant's saved memory, `minecraft/mindcraft/bots/<Name>/memory.json`, and only while nobody of their group is alive.
+- **The inhabitants' processes:** A lock on `minecraft/logs/inhabitants.log`, which Mindcraft's agents inherit as their output, is the proof whether any of them lives; only with it locked may the group number in `inhabitants-run.json` be signalled by a launcher that did not start them. No test may signal a process it did not start: `tests/test_minecraft_launcher.py` replaces `os.killpg`, and every launcher there comes from `self.launcher(...)` with a fake one.
 - **Her autobiographical memory:** It holds only her own life, because every account can see it. `core/memory/autobiography.py` reads nothing but life events and its own day summaries: never `person.conversations`, the chat tables, ChromaDB, a dossier, an insight or a person model. A chat message may be used as a recall query but nothing of a chat is written to it; quoted speech is dropped from every episode, so what a player said in Minecraft never becomes a memory. Never give it to the Minecraft voice prompt. Its day summary is an LLM call taken with no lock held, after she is already asleep; a failure is logged and the day is carried into the next summary.
 - **Privacy between people:** One person's prompts and pages never contain another person's words or identity: no name, no person key, no per-person count, nothing of or about their conversation. Others appear only as anonymous aggregates (how many people she met, a total message count that cannot be pinned on one person). Enforce it at the source: `Person.get_current_state(partner=...)`, `get_communication_stats(partner)` and the social tracker's `format_for_prompt`/`get_stats`/`describe_day(partner=...)` name only that partner and default to naming nobody. A person key comes from the account id (`user:<id>`, `BeingStore.person_key`), never from a display name, and is never given out while it holds data; the display name is only how she addresses them. The admin-only pages (Admin, Console, Debug Info) are the exception.
 - **No `.env` in VCS:** The `.env` file contains secrets and must never be committed. Use `.env.example` as the template.
@@ -420,6 +423,11 @@ git commit -m "<conventional commit message>"
 | `2026-11-17-minecraft-world-design.md` | Minecraft world spec — a private server, a Node bridge with observe and act, a scene and action list built from the world, needs credited from real outcomes |
 | `2026-11-18-minecraft-inhabitants-design.md` | Company in her Minecraft world spec — two Mindcraft agents she can see, hear, talk with inside a beat and remember; a narrow prompt for her lines; cost and privacy limits |
 | `2026-11-18-minecraft-inhabitants-implementation.md` | Company in her Minecraft world implementation — the Mindcraft trial and its results, bridge hearing and `/say`, talk actions, her voice, the talk, the inhabitants process |
+| `2026-12-22-lasting-friends-design.md` | Lasting friends spec — company that stays, a friend's words kept in one place, her memory of a friend, and two letter friends in our own code |
+| `2026-12-29-lasting-friends-1-company-that-stays.md` | Lasting friends, part 1 — the inhabitants come back: a call count in real time, care of their saved memory, ending the whole process group |
+| `2026-12-29-lasting-friends-2-one-place-for-words.md` | Lasting friends, part 2 — what a friend says is kept in the friend tables only; the rest of her mind gets facts |
+| `2026-12-29-lasting-friends-3-her-memory-of-a-friend.md` | Lasting friends, part 3 — her memory of each friend |
+| `2026-12-29-lasting-friends-4-elin-and-marek.md` | Lasting friends, part 4 — the letter friends Elin and Marek |
 
 ## graphify
 
