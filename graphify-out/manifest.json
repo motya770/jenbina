@@ -1284,9 +1284,9 @@
     "semantic_hash": ""
   },
   "core/heartbeat/host.py": {
-    "mtime": 1798554682.2092283,
-    "seen": 1798554765.69458,
-    "ast_hash": "999d50933f053095e758213884768be1",
+    "mtime": 1798555103.125081,
+    "seen": 1798555140.715177,
+    "ast_hash": "9ce53f090d49807c6abcb8676662f7ae",
     "semantic_hash": ""
   },
   "core/heartbeat/outreach.py": {
@@ -1332,9 +1332,9 @@
     "semantic_hash": ""
   },
   "tests/test_heartbeat_host.py": {
-    "mtime": 1798554647.863751,
-    "seen": 1798554765.69469,
-    "ast_hash": "e1226af92cd4494d510a2cf7166beb31",
+    "mtime": 1798555082.0852547,
+    "seen": 1798555140.715285,
+    "ast_hash": "0b36f1b9f0a14a2a1d78b00c74ef25d9",
     "semantic_hash": ""
   },
   "tests/test_heartbeat_outreach.py": {
@@ -1416,9 +1416,9 @@
     "semantic_hash": ""
   },
   "core/environment/minecraft/provider.py": {
-    "mtime": 1798554682.2085252,
-    "seen": 1798554765.694556,
-    "ast_hash": "a01f329b38a62b4f4fb526525cbd6599",
+    "mtime": 1798555103.1261253,
+    "seen": 1798555140.715151,
+    "ast_hash": "4d71c593e82e82b9a167f038c23e7a62",
     "semantic_hash": ""
   },
   "core/environment/minecraft/scene.py": {
@@ -1542,9 +1542,9 @@
     "semantic_hash": ""
   },
   "core/environment/minecraft/conversation.py": {
-    "mtime": 1798550460.6666622,
-    "seen": 1798550611.3241448,
-    "ast_hash": "65061b69a2fb8dfe51f84717fe79e900",
+    "mtime": 1798555103.1264126,
+    "seen": 1798555140.715147,
+    "ast_hash": "022ec083b6889c84c6e4d3a649144967",
     "semantic_hash": ""
   },
   "minecraft/bridge/hearing.js": {
@@ -1596,9 +1596,9 @@
     "semantic_hash": ""
   },
   "tests/test_minecraft_inhabitants.py": {
-    "mtime": 1798554520.4449189,
-    "seen": 1798554765.694704,
-    "ast_hash": "770abee73ac0df5ec6aabed98f8c721a",
+    "mtime": 1798555082.0857232,
+    "seen": 1798555140.7152991,
+    "ast_hash": "d58546dc16113885dcd36b5b15cd1261",
     "semantic_hash": ""
   },
   "docs/plans/2026-11-18-minecraft-inhabitants-design.md": {
@@ -1782,9 +1782,9 @@
     "semantic_hash": ""
   },
   "core/environment/minecraft/call_meter.py": {
-    "mtime": 1798548097.7181914,
-    "seen": 1798550611.3241441,
-    "ast_hash": "39f1319ea5d0df7f61a94769197aca67",
+    "mtime": 1798555103.12462,
+    "seen": 1798555140.7151449,
+    "ast_hash": "1a5d0dc22d941163e78821535153af76",
     "semantic_hash": ""
   },
   "core/environment/minecraft/inhabitant_files.py": {
@@ -1794,9 +1794,9 @@
     "semantic_hash": ""
   },
   "tests/test_minecraft_company.py": {
-    "mtime": 1798548097.718341,
-    "seen": 1798550611.3242712,
-    "ast_hash": "be47c72e9fb23e8852f0648a064b89da",
+    "mtime": 1798555082.0847576,
+    "seen": 1798555140.715298,
+    "ast_hash": "c796edf33c2254da9fe08372cd32f845",
     "semantic_hash": ""
   },
   "docs/plans/2026-12-22-lasting-friends-design.md": {
