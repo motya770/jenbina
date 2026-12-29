@@ -446,8 +446,12 @@ class JenbinaHost:
                 if self._current(tenure):
                     self.store.renew_lease(tenure.owner, self.clock())
             finally:
-                self.store.release_lease(tenure.owner)
-                self._end_tenure(tenure)
+                try:
+                    self.store.release_lease(tenure.owner)
+                finally:
+                    # Also when that failed: her heart has stopped, so this
+                    # host must not go on saying that it has her.
+                    self._end_tenure(tenure)
         finally:
             self.lock.release()
 

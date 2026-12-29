@@ -1326,6 +1326,34 @@ class TestStopOnAnInterruptedThread(HostCase):
         self.assertEqual(self.store.lease_owner(), "")
 
 
+class TestALeaseThatCannotBeReleased(HostCase):
+    def test_hosting_ends_all_the_same(self):
+        with patch.object(self.store, "release_lease", side_effect=sqlite3.OperationalError("locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.host.stop()
+        self.assertFalse(self.host.hosting)
+
+    def test_hosting_ends_all_the_same_without_the_mind_lock(self):
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            with self.host.lock:
+                held.set()
+                done.wait(10)
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        self.assertTrue(held.wait(10))
+        try:
+            with patch.object(self.store, "release_lease", side_effect=sqlite3.OperationalError("locked")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.host.stop(patience=0)
+            self.assertFalse(self.host.hosting)
+        finally:
+            done.set()
+            thread.join(10)
+
+
 class TestAbandonedBeat(HostCase):
     """The real runner, with ScriptedLLM and a fake Minecraft world."""
 
