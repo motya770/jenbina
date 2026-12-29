@@ -1,0 +1,116 @@
+{
+  "commit": "e1c1fc3ffa481506c2445fc639e16dba504b5920",
+  "entries": [
+    {
+      "lines": [
+        "My brain disconnected, try again."
+      ],
+      "source": "src/models/gpt.js",
+      "literal": "My brain disconnected, try again."
+    },
+    {
+      "lines": [
+        "Vision is only supported by certain models."
+      ],
+      "source": "src/models/gpt.js",
+      "literal": "Vision is only supported by certain models."
+    },
+    {
+      "lines": [
+        "I thought too hard, sorry, try again."
+      ],
+      "source": "src/models/ollama.js",
+      "literal": "I thought too hard, sorry, try again."
+    },
+    {
+      "lines": [
+        "An unexpected error occurred, please try again."
+      ],
+      "source": "src/models/gemini.js",
+      "literal": "An unexpected error occurred, please try again."
+    },
+    {
+      "lines": [
+        "No response from Claude."
+      ],
+      "source": "src/models/claude.js",
+      "literal": "No response from Claude."
+    },
+    {
+      "lines": [
+        "No response received."
+      ],
+      "source": "src/models/openrouter.js",
+      "literal": "No response received."
+    },
+    {
+      "lines": [
+        "No response data."
+      ],
+      "source": "src/models/ollama.js",
+      "literal": "No response data."
+    },
+    {
+      "lines": [
+        "Hello world! I am Mira",
+        "Hello world! I am Tobin"
+      ],
+      "source": "src/agent/agent.js",
+      "literal": "\"Hello world! I am \"+this.name"
+    },
+    {
+      "lines": [
+        "Restarting.",
+        "Exiting."
+      ],
+      "source": "src/agent/agent.js",
+      "literal": "code > 1 ? 'Restarting.': 'Exiting.'"
+    },
+    {
+      "lines": [
+        "Shutting up."
+      ],
+      "source": "src/agent/commands/actions.js",
+      "literal": "agent.openChat('Shutting up.')"
+    },
+    {
+      "lines": [
+        "*Jenbina used goal*",
+        "*sam_k used goToPlayer*"
+      ],
+      "source": "src/agent/agent.js",
+      "literal": "`*${source} used ${user_command_name.substring(1)}*`"
+    },
+    {
+      "lines": [
+        "*used goal*",
+        "*used goToPlayer*"
+      ],
+      "source": "src/agent/agent.js",
+      "literal": "`*used ${command_name.substring(1)}*`"
+    },
+    {
+      "lines": [
+        "Command '!foo' does not exist.",
+        "Command '!barBaz' does not exist."
+      ],
+      "source": "src/agent/agent.js",
+      "literal": "`Command '${user_command_name}' does not exist.`"
+    },
+    {
+      "lines": [
+        "Agent did not use command in the last 3 auto-prompts. Stopping auto-prompting.",
+        "Agent did not use command in the last 12 auto-prompts. Stopping auto-prompting."
+      ],
+      "source": "src/agent/self_prompter.js",
+      "literal": "`Agent did not use command in the last ${MAX_NO_COMMAND} auto-prompts. Stopping auto-prompting.`"
+    },
+    {
+      "lines": [
+        "newAction is disabled. Enable with allow_insecure_coding=true in settings.js"
+      ],
+      "source": "src/agent/commands/actions.js",
+      "literal": "newAction is disabled. Enable with allow_insecure_coding=true in settings.js"
+    }
+  ]
+}
