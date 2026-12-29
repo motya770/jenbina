@@ -27,6 +27,8 @@ MAX_LINE = 200
 LOWEST_NEEDS = 5
 STRONGEST_EMOTIONS = 3
 ME = "me"
+
+
 def clean_line(text) -> str:
     """Her line, safe to say aloud: one line, never a command, at most
     ``MAX_LINE`` characters, cut at a word where there is one.
