@@ -51,6 +51,10 @@ def _pid_namespace() -> str:
         return ""
 
 
+class NotOwner(RuntimeError):
+    """A write was asked for by a process that does not own her."""
+
+
 def make_owner_id() -> str:
     """Identify this host process and this particular attempt to host her."""
     return f"{socket.gethostname()}|{_pid_namespace()}:{os.getpid()}:{uuid4().hex[:8]}"
@@ -140,6 +144,21 @@ class BeingStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def owned(self, owner: str) -> Iterator[sqlite3.Connection]:
+        """One transaction of the process that owns her.
+
+        The lease is checked inside it, under SQLite's writer lock, so nothing
+        can take her over before it ends. Raises ``NotOwner`` when ``owner``
+        does not have her; any error rolls the whole transaction back.
+        """
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            lease = conn.execute("SELECT owner FROM being_lease WHERE id = 1").fetchone()
+            if not owner or lease is None or lease["owner"] != owner:
+                raise NotOwner("Another process has her now.")
+            yield conn
+
     def load_state(self) -> tuple[str, dict] | None:
         with self._connection() as conn:
             row = conn.execute(
@@ -174,16 +193,25 @@ class BeingStore:
             )
         return True
 
+    @staticmethod
+    def insert_event(conn: sqlite3.Connection, kind: str, title: str, detail: dict | None,
+                     created_at: datetime | None) -> int:
+        """One life event, inside a transaction the caller has open."""
+        cursor = conn.execute(
+            """INSERT INTO being_events (kind, title, detail_json, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (kind, title, json.dumps(detail) if detail else None,
+             (created_at or datetime.now()).isoformat()),
+        )
+        return cursor.lastrowid
+
     def store_event(self, kind: str, title: str, detail: dict | None = None,
-                    created_at: datetime | None = None) -> int:
-        with self._connection() as conn:
-            cursor = conn.execute(
-                """INSERT INTO being_events (kind, title, detail_json, created_at)
-                   VALUES (?, ?, ?, ?)""",
-                (kind, title, json.dumps(detail) if detail else None,
-                 (created_at or datetime.now()).isoformat()),
-            )
-            return cursor.lastrowid
+                    created_at: datetime | None = None, owner: str | None = None) -> int:
+        """With an ``owner``, only the process that has her writes; anyone
+        else gets ``NotOwner``."""
+        transaction = self._connection() if owner is None else self.owned(owner)
+        with transaction as conn:
+            return self.insert_event(conn, kind, title, detail, created_at)
 
     def get_events(self, limit: int = 200) -> list[dict]:
         """The newest events, oldest first, in UserDatabase.get_events format."""
@@ -342,6 +370,12 @@ class BeingStore:
                 (now.isoformat(), owner),
             )
             return cursor.rowcount == 1
+
+    def lease_owner(self) -> str:
+        """Who holds her, ``""`` when nobody does."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT owner FROM being_lease WHERE id = 1").fetchone()
+        return row["owner"] if row else ""
 
     def release_lease(self, owner: str) -> None:
         with self._connection() as conn:

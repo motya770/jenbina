@@ -4,9 +4,11 @@ A beat calls ``observe`` once before it thinks and ``perform`` once after it
 has decided. She is logged in only inside those two calls, so she never stands
 idle in a running world while her mind works.
 
-Others may live in the world too. She sees them in her scene, is shown what
-they said, and can choose to talk with one: a short exchange inside
-``perform``, her lines written by the ``voice`` the beat passes in.
+Others may live in the world too. She sees them in her scene, is told that
+they spoke, and can choose to talk with one: a short exchange inside
+``perform``, her lines written by the ``voice`` the beat passes in. What
+anyone says goes to the friend tables and to that voice, nowhere else: her
+memory gets the fact that it was said, and a talk comes to a ``Contact``.
 
 Her host calls ``start`` when it begins hosting her and ``stop`` when it ends:
 with a launcher, that starts and stops the world's own processes.
@@ -14,22 +16,30 @@ with a launcher, that starts and stops the world's own processes.
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from urllib.parse import urlsplit
 
+from core.friends.contact import Contact, outcome_sentence
+from core.friends.store import OVERHEARD_LENGTH, OwnedFriends, inhabitant_id
+
 from .bridge_client import DEFAULT_BRIDGE_URL, MinecraftBridge, WorldUnavailable
-from .conversation import ME, inhabitant_key
+from .conversation import ME
 from .launcher import WorldLauncher, is_local, repo_root
 from .scene import (
-    SLEEP, TALK, Scene, WorldAction, build_scene, place_label, plain_name, resolve_action, safe_speech,
-    time_of_day,
+    SLEEP, TALK, Scene, WorldAction, build_scene, place_label, plain_name, players, resolve_action,
+    safe_speech, time_of_day,
 )
+from .speech import Heard, QuietBridge, answers
+
+logger = logging.getLogger("jenbina.minecraft")
 
 MEMORY_KEY = "minecraft"
 DEATH_SECURITY_PENALTY = 30.0
@@ -41,19 +51,12 @@ TALK_SECONDS = 90.0
 ANSWER_WAIT_MS = 30000
 APPROACH_BUDGET_MS = 25000
 TALKS_PER_DAY = 12
-# What she overheard is shown on her next look, unless it has grown old.
+# That someone spoke is told on her next look, unless it has grown old.
 HEARD_KEEP = timedelta(hours=1)
 HEARD_LIMIT = 20
-HEARD_LENGTH = 256
-# How many of the last lines exchanged with each inhabitant she keeps.
-LAST_LINES = 6
+# How much of one reply her voice goes on with; the rest is overheard.
 REPLY_LINES = 3
-TALK_SUMMARY_LIMIT = 600
 NO_WORDS = "I could not find the words to say to {name}."
-NO_ANSWER = "I spoke to {name} but got no answer."
-NOT_FOUND = "I looked for {name} but could not find them in the world."
-LOST_TOUCH = " Then I lost touch with the world."
-MORE_SAID = " (and more was said.)"
 
 
 @dataclass
@@ -71,6 +74,8 @@ class Outcome:
     # She acted, or may have, and did not see the result: what she knows of
     # the world is from before the action.
     unseen: bool = False
+    # What a talk came to, without a word of it; ``None`` for anything else.
+    contact: Contact | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -166,18 +171,16 @@ class MinecraftWorld:
             return 0
 
     @staticmethod
-    def _stash_heard(own: dict, observation: dict | None, now: datetime) -> None:
-        """Keep what an observation says was heard, for her next look."""
-        if not isinstance(observation, dict):
+    def _hear(own: dict, friends: OwnedFriends | None, heard: Sequence[Heard], now: datetime) -> None:
+        """Put away what was said: the words in the friend tables, and that it
+        was said in her memory, for her next look."""
+        if not heard:
             return
+        if friends is not None:
+            friends.overheard([(line.speaker, line.text, line.whisper) for line in heard], now)
         carried = own.get("heard") if isinstance(own.get("heard"), list) else []
-        for entry in observation.get("heard") or []:
-            if not isinstance(entry, dict):
-                continue
-            speaker, text = entry.get("from"), entry.get("text")
-            if isinstance(speaker, str) and isinstance(text, str):
-                carried.append({"from": speaker, "text": text[:HEARD_LENGTH],
-                                "whisper": bool(entry.get("whisper")), "at": now.isoformat()})
+        carried = carried + [{"from": line.speaker, "whisper": line.whisper, "at": now.isoformat()}
+                             for line in heard]
         own["heard"] = carried[-HEARD_LIMIT:]
 
     @staticmethod
@@ -213,42 +216,57 @@ class MinecraftWorld:
         return (time_of_day(now) == "night"
                 or person.maslow_needs.get_need_satisfaction("sleep") < sleep_config.low_sleep_need)
 
-    def observe(self, person, memory: dict, sleep_config=None, waiting=nullcontext) -> Scene:
+    def observe(self, person, memory: dict, sleep_config=None, waiting=nullcontext,
+                friends: OwnedFriends | None = None) -> Scene:
         """Log in, look, log out. Raises ``WorldUnavailable`` if she cannot.
+
+        ``friends`` are the friend tables as her host writes them: what she
+        hears goes there, and without them she is offered no talk.
 
         ``waiting`` is entered only around the calls to the bridge, so the
         host can let a chat message be answered while this thread waits for
         the world. Her state is touched only after it has been left.
         """
+        heard: list[Heard] = []
+        bridge = QuietBridge(self.bridge, heard.extend)
         with waiting():
             if self.launcher is not None:
                 # A world that is still starting, or that went down, is waited
                 # for here, with her mind free to talk meanwhile.
                 self.launcher.ensure_ready()
             try:
-                observation = self.bridge.start_session()
+                observation = bridge.start_session()
             finally:
                 self._leave()
+            if self.launcher is not None:
+                near, elsewhere = players(observation)
+                self.launcher.note_company([name for name, _ in near] + elsewhere)
         now = self.clock()
         own = self._memory(memory)
         position = observation.get("position") or {}
         if "home" not in own and all(k in position for k in ("x", "y", "z")):
             own["home"] = [position["x"], position["y"], position["z"]]
         self.sync_body(person, observation, now)
-        # What she overheard since her last look, then what she hears now.
-        heard = self._take_heard(own, now) + [e for e in observation.get("heard") or [] if isinstance(e, dict)]
+        if heard and friends is not None:
+            friends.overheard([(line.speaker, line.text, line.whisper) for line in heard], now)
+        # Who spoke since her last look, then who speaks as she looks.
+        spoke = self._take_heard(own, now) + [{"from": line.speaker, "whisper": line.whisper} for line in heard]
         return build_scene(
             observation, own.get("home"), now, self._can_sleep(person, sleep_config, now),
-            heard=heard, can_talk=self._talks_today(own, now) < self.talks_per_day)
+            heard=spoke, can_talk=friends is not None and self._talks_today(own, now) < self.talks_per_day)
 
     def perform(self, scene: Scene, chosen_text: str, person, memory: dict, waiting=nullcontext,
-                voice=None, keep_going=None) -> Outcome:
-        """Do what she chose and report what really happened. Never raises.
+                voice=None, keep_going=None, friends: OwnedFriends | None = None) -> Outcome:
+        """Do what she chose and report what really happened.
+
+        It raises only when the friend tables cannot be written: ``NotOwner``
+        once somebody else has her, or the database's own error.
 
         ``waiting`` is entered only around the calls to the bridge; see ``observe``.
         ``voice`` writes her lines when she chooses to talk (see
         ``conversation.Voice``); without one she has no words. ``keep_going``
         returns false once her host no longer has her: a talk then stops.
+        ``friends`` as in ``observe``.
         """
         action = resolve_action(scene.actions, chosen_text)
         if action is None:
@@ -258,29 +276,31 @@ class MinecraftWorld:
             # her host takes her out of the world, without holding her mind.
             return Outcome(True, "", SLEEP, action, place=scene.place)
         elif action.name == TALK:
-            outcome = self._talk(scene, action, person, memory, waiting, voice, keep_going)
+            outcome = self._talk(scene, action, person, memory, waiting, voice, keep_going, friends)
         else:
-            outcome = self._act(scene, action, person, memory, waiting)
+            outcome = self._act(scene, action, person, memory, waiting, friends)
         if outcome.summary:
             label = action.label if action is not None else chosen_text
             person.working_memory.add_note(
                 f"In the world just now I tried to: {label}. {outcome.summary}", cycles=2)
         return outcome
 
-    def _act(self, scene: Scene, action: WorldAction, person, memory: dict, waiting=nullcontext) -> Outcome:
-        arrived = None
+    def _act(self, scene: Scene, action: WorldAction, person, memory: dict, waiting=nullcontext,
+             friends: OwnedFriends | None = None) -> Outcome:
+        heard: list[Heard] = []
+        bridge = QuietBridge(self.bridge, heard.extend)
         try:
             # An action can take most of a minute: nothing of hers is touched
             # while this thread only waits for the bridge.
             with waiting():
                 try:
-                    arrived = self.bridge.start_session()
-                    result = self.bridge.act(action.name, action.args)
+                    bridge.start_session()
+                    result = bridge.act(action.name, action.args)
                 finally:
                     self._leave()
         except WorldUnavailable as err:
             # What she heard on arriving has left the bridge; it is kept here.
-            self._stash_heard(self._memory(memory), arrived, self.clock())
+            self._hear(self._memory(memory), friends, heard, self.clock())
             # The action may have begun before the world was lost.
             return Outcome(False, f"I could not reach the world to do it ({err}).",
                            action=action, place=scene.place, unseen=True)
@@ -289,8 +309,7 @@ class MinecraftWorld:
         own = self._memory(memory)
         observation = result.get("observation")
         # Anything said while she was thinking or acting waits for her next look.
-        self._stash_heard(own, arrived, now)
-        self._stash_heard(own, observation if isinstance(observation, dict) else None, now)
+        self._hear(own, friends, heard, now)
         if not isinstance(observation, dict):
             # She was cut off (an action that ran out of time): where she is
             # and how her body is now is not known. Nothing is made up from
@@ -318,26 +337,28 @@ class MinecraftWorld:
     # -- talking ------------------------------------------------------------
 
     def _talk(self, scene: Scene, action: WorldAction, person, memory: dict, waiting,
-              voice, keep_going) -> Outcome:
+              voice, keep_going, friends: OwnedFriends | None) -> Outcome:
         """A short exchange with another inhabitant, inside this one beat.
 
         Every call to the bridge is made with her mind released; her voice is
         asked with it held (the LLM wait releases it by itself). She is logged
-        out at the end whatever happened.
+        out at the end whatever happened. The words go to the friend tables;
+        what comes back is a ``Contact``.
         """
         name = plain_name(action.args.get("player"))
-        if voice is None or name is None:
+        if voice is None or friends is None or name is None:
             return Outcome(False, NO_WORDS.format(name=name or "them"), action=action, place=scene.place)
         own = self._memory(memory)
-        people = own.get("people") if isinstance(own.get("people"), dict) else {}
-        known = people.get(name) if isinstance(people.get(name), dict) else {}
-        last_lines = [line for line in known.get("lines") or [] if isinstance(line, str)]
+        friend_id = inhabitant_id(name)
 
-        transcript: list[tuple[str, str]] = []
-        looks: list[dict] = []      # every observation the bridge gave during the talk
+        transcript: list[tuple[str, str]] = []    # for her voice: made safe to quote
+        lines: list[tuple[str, str]] = []         # for the friend tables: as said
+        heard: list[Heard] = []                   # overheard, not yet put away
+        bridge = QuietBridge(self.bridge, heard.extend)
+        shown: tuple[int, ...] = ()               # overheard lines her voice was given
         observation = None
-        said = 0
-        offline = abandoned = False
+        said = answered = 0
+        delivered = offline = abandoned = False
         lost: WorldUnavailable | None = None
         started = self.timer()
 
@@ -346,21 +367,25 @@ class MinecraftWorld:
 
         try:
             with waiting():
-                looks.append(self.bridge.start_session())
+                bridge.start_session()
                 if action.args.get("near"):
                     # Walking up is a courtesy: the talk goes on if she cannot.
-                    walked = self.bridge.act("approach_player", {"name": name}, APPROACH_BUDGET_MS)
-                    if isinstance(walked.get("observation"), dict):
-                        looks.append(walked["observation"])
+                    walked = bridge.act("approach_player", {"name": name}, APPROACH_BUDGET_MS)
                     if walked.get("left_world"):
                         # A walk that overran ended with her logged out.
-                        looks.append(self.bridge.start_session())
+                        bridge.start_session()
+            # What was said as she came up is there for her first line.
+            self._hear(own, friends, heard, self.clock())
+            heard.clear()
+            friend = friends.view(friend_id)
             while said < MAX_EXCHANGES and self.timer() - started < TALK_SECONDS:
                 if not hosting():
                     # Her host no longer has her: she is not this process's to speak for.
                     abandoned = True
                     break
-                line, end = voice(name, scene.descriptions, last_lines, transcript)
+                line, end = voice(name, scene.descriptions, friend, transcript)
+                if friend is not None:
+                    shown = tuple(message.id for message in friend.overheard)
                 if not hosting():
                     # Her mind was free while the words were found, and her host
                     # changed hands meanwhile: they are not said.
@@ -372,7 +397,7 @@ class MinecraftWorld:
                 wait_ms = int(min(ANSWER_WAIT_MS, left * 1000))
                 try:
                     with waiting():
-                        reply = self.bridge.say(name, line, wait_ms)
+                        reply, theirs = bridge.say(name, line, wait_ms)
                 except WorldUnavailable:
                     said += 1       # the line may have been said before the world was lost
                     raise
@@ -380,23 +405,24 @@ class MinecraftWorld:
                     offline = True
                     break
                 said += 1
-                # Kept the way everything said is kept: quotable inside double quotes.
+                delivered = True
+                lines.append(("her", line))
+                # Kept the way everything said is quoted: inside double quotes.
                 transcript.append((ME, line.replace('"', "'")))
-                pieces = [entry for entry in reply.get("heard") or []
-                          if isinstance(entry, dict) and entry.get("from") == name
-                          and safe_speech(entry.get("text"))]
-                theirs = [safe_speech(entry["text"]) for entry in pieces[:REPLY_LINES]]
+                pieces = [piece for piece in theirs if safe_speech(piece.text)]
+                if answers([piece.text for piece in theirs]):
+                    answered += 1
+                lines.extend(("friend", piece.text[:OVERHEARD_LENGTH]) for piece in pieces[:REPLY_LINES])
+                transcript.extend((name, safe_speech(piece.text)) for piece in pieces[:REPLY_LINES])
                 # More pieces than a reply holds are not lost: she overheard them.
-                looks.append({"heard": pieces[REPLY_LINES:]})
-                transcript.extend((name, text) for text in theirs)
-                if not theirs or end:
+                heard.extend(pieces[REPLY_LINES:])
+                if not pieces or end:
                     break
             if not abandoned and not hosting():
                 abandoned = True
             if not abandoned:
                 with waiting():
-                    observation = self.bridge.observe()
-                looks.append(observation)
+                    observation = bridge.observe()
         except WorldUnavailable as err:
             lost = err
             observation = None
@@ -405,72 +431,42 @@ class MinecraftWorld:
                 self._leave()
 
         now = self.clock()
-        for look in looks:
-            self._stash_heard(own, look, now)
         self.sync_body(person, observation, now)
-        answers = [text for speaker, text in transcript if speaker != ME]
         if said > 0:
             own["talks"] = {"day": now.date().isoformat(), "count": self._talks_today(own, now) + 1}
-        if transcript:
-            lines = [f"{'me' if speaker == ME else name}: {text}" for speaker, text in transcript]
-            if not isinstance(own.get("people"), dict):
-                own["people"] = {}
-            own["people"][name] = {
-                "met": known.get("met") or now.isoformat(),
-                "talks": int(known.get("talks") or 0) + 1,
-                "last": now.isoformat(),
-                "lines": (last_lines + lines)[-LAST_LINES:],
-            }
-        self._remember_talk(person, name, answers)
-
         place = place_label(observation, own.get("home")) if observation is not None else scene.place
-        unseen = observation is None
-        if answers:
-            # Whole lines while they fit; never cut in the middle of what someone said.
-            summary = f"I talked with {name}."
-            for speaker, text in transcript:
-                piece = f' I said: "{text}"' if speaker == ME else f' {name} said: "{text}"'
-                if len(summary) + len(piece) + len(MORE_SAID) > TALK_SUMMARY_LIMIT:
-                    summary += MORE_SAID
-                    break
-                summary += piece
-            if lost is not None:
-                summary += LOST_TOUCH
-            return Outcome(True, summary, action.need_key, action, place=place,
-                           observation=observation, unseen=unseen)
+
+        problem = None
         if lost is not None:
-            # A line may have been said before the world was lost.
-            summary = f"I could not reach the world to do it ({lost})."
-        elif said > 0:
-            summary = NO_ANSWER.format(name=name)
-        elif offline:
-            summary = NOT_FOUND.format(name=name)
-        else:
-            summary = NO_WORDS.format(name=name)
-        return Outcome(False, summary, action=action, place=place, observation=observation, unseen=unseen)
+            problem = "lost_touch"
+        elif not delivered:
+            problem = "not_found" if offline else "no_words"
+        contact = friends.record_talk(
+            Contact(friend_id, name, "talk", delivered=delivered, answered=answered > 0,
+                    answers=answered, problem=problem),
+            lines, place, now,
+            # In a talk that never happened nothing was taken up: it waits for the next.
+            heard=shown if delivered else ())
+        # After the talk itself, so the friend's page reads in order.
+        try:
+            self._hear(own, friends, heard, now)
+        except sqlite3.Error as err:
+            # The talk is on her timeline by now, so it still counts.
+            logger.warning("What more was said in a talk could not be kept (%s).", type(err).__name__)
+        if contact.answered:
+            self._note_contact(person, contact)
+        return Outcome(
+            contact.answered, outcome_sentence(contact),
+            action.need_key if contact.answered else None, action, place=place,
+            observation=observation, unseen=observation is None, contact=contact)
 
     @staticmethod
-    def _remember_talk(person, name: str, answers: list[str]) -> None:
-        """What they said shapes what she knows of them; the talk counts once
-        as social contact. An inhabitant is kept apart from the people she
-        talks with in the app by its own key."""
-        if not answers:
-            return
-        key = inhabitant_key(name)
-        social = getattr(person, "social_cognition", None)
-        if social is not None:
-            model = social.get_or_create_model(key)
-            beliefs = list(model.beliefs)
-            for text in answers:
-                social.observe_entity_message(key, text)
-            # A belief is free text lifted from what was said, and is shown
-            # unquoted wherever a person model is printed. What someone says
-            # in the game is kept only as quoted speech, so none is kept here.
-            model.beliefs[:] = beliefs
+    def _note_contact(person, contact: Contact) -> None:
+        """Count an answered talk once as social contact."""
         tracker = getattr(person, "social_interaction_tracker", None)
         if tracker is not None:
-            from ...social.social_interaction_tracker import infer_emotional_tone
-            tracker.record_chat(key, infer_emotional_tone(" ".join(answers)))
+            tone = "warm" if contact.feeling > 0 else "neutral" if contact.feeling == 0 else "tense"
+            tracker.record_chat(contact.friend_id, tone)
 
 
 def _talks_per_day(env: Mapping[str, str]) -> int:

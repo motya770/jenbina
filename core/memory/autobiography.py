@@ -37,7 +37,7 @@ from datetime import date, datetime, timedelta
 from typing import Iterable, Optional, Sequence
 
 from core.timeline.events import (
-    ACTION, BODY, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, SURPRISE, THOUGHT, WAKE, TimelineEvent, shorten,
+    ACTION, BODY, CONTACT, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, SURPRISE, THOUGHT, WAKE, TimelineEvent, shorten,
 )
 
 
@@ -288,6 +288,11 @@ def episode_from_event(event: TimelineEvent, place: str = "",
                 text += f". {outcome}"
             if outcome.startswith("I talked with"):
                 importance += 0.3
+    elif kind == CONTACT:
+        # A fixed sentence about who it was and whether they answered.
+        text = unquoted(detail.get("sentence") or "")
+        place = str(detail.get("location") or place or "")
+        importance = 0.6 if detail.get("answered") else 0.3
     elif kind == MOVE:
         place = str(detail.get("to") or place or "")
         text = f"I went from {detail.get('from') or 'somewhere'} to {place}"
@@ -559,7 +564,8 @@ def rank(episodes: Sequence[Episode], query_text: str, now: datetime, k: int,
         return []
     candidates = [e for e in episodes if e.at <= now]
     if skip_recent_actions > 0:
-        recent = [i for i, e in enumerate(candidates) if e.kind == ACTION][-skip_recent_actions:]
+        # A talk is an action of hers too, recorded as a contact.
+        recent = [i for i, e in enumerate(candidates) if e.kind in (ACTION, CONTACT)][-skip_recent_actions:]
         skipped = set(recent)
         candidates = [e for i, e in enumerate(candidates) if i not in skipped]
     if not candidates:

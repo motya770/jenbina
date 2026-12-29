@@ -814,7 +814,9 @@ class TestSavedWorldMemory(unittest.TestCase):
         self.assertEqual(Situation.from_dict({"world": "nonsense"}, NOON).world, {})
 
     def test_the_host_hands_the_runner_its_world_and_that_worlds_memory(self):
-        from core.heartbeat.host import JenbinaHost
+        import threading
+
+        from core.heartbeat.host import JenbinaHost, Tenure
         seen = {}
 
         def iteration(**kwargs):
@@ -829,6 +831,7 @@ class TestSavedWorldMemory(unittest.TestCase):
                            clock=lambda: NOON, iteration_fn=iteration, meta_cognitive_system=MagicMock(),
                            owner="test", world_provider=world)
         host.person = SimpleNamespace()
+        host._tenure = Tenure("test", threading.Event())       # a beat belongs to a takeover
         with patch("core.heartbeat.host.choose_outreach_target", return_value=None):
             host._beat(NOON)
         self.assertIs(seen["world_provider"], world)
@@ -1023,6 +1026,28 @@ class TestWorldWithALauncher(ProviderCase):
         with self.assertRaises(WorldUnavailable):
             self.world.observe(self.person, self.memory, self.config)
         self.assertEqual(self.bridge.calls, [])
+
+    def test_looking_tells_the_launcher_who_is_there(self):
+        self.bridge.observation = observation(
+            nearby={"players": [{"name": "Mira", "distance": 3}]}, elsewhere=["Tobin", "not a name!"])
+        self.world.observe(self.person, self.memory, self.config)
+        self.launcher.note_company.assert_called_once_with(["Mira", "Tobin"])
+
+    def test_looking_at_an_empty_world_says_nobody_is_there(self):
+        self.world.observe(self.person, self.memory, self.config)
+        self.launcher.note_company.assert_called_once_with([])
+
+    def test_a_look_that_failed_says_nothing_of_who_is_there(self):
+        self.bridge.fail_start = True
+        with self.assertRaises(WorldUnavailable):
+            self.world.observe(self.person, self.memory, self.config)
+        self.launcher.note_company.assert_not_called()
+
+    def test_looking_works_without_a_launcher(self):
+        world = MinecraftWorld(self.bridge, clock=lambda: self.now)
+        self.bridge.observation = observation(elsewhere=["Mira"])
+        scene = world.observe(self.person, self.memory, self.config)
+        self.assertIn("Mira", " ".join(scene.descriptions))
 
     def test_without_a_launcher_start_and_stop_do_nothing(self):
         world = MinecraftWorld(self.bridge)

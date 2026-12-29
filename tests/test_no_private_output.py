@@ -5,6 +5,7 @@ import ast
 import glob
 import io
 import os
+import sqlite3
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -12,9 +13,12 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core.environment.minecraft.conversation import Voice
 from core.insights.insight_system import InsightSystem
 from core.memory.conversation_memory import ChromaMemoryManager
+from core.person.person import Person
 from core.research import user_research
+from core.simulation_runner import BeatFailed, _keeping_friends
 from core.ui import sidebar
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -123,6 +127,28 @@ class TestInsightAndResearchPrints(unittest.TestCase):
             self.assertEqual(user_research.research_user(llm, "A", "a@b.c"), {})
         self.assertNotIn(SECRET, out.getvalue())
         self.assertIn("RuntimeError", out.getvalue())
+
+
+class TestAFriendsWordsAreNeverPrinted(unittest.TestCase):
+    """An error raised where a friend's words are handled may carry them."""
+
+    def test_a_voice_that_fails_logs_only_the_kind_of_error(self):
+        llm = MagicMock()
+        llm.invoke.side_effect = RuntimeError(SECRET)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(Voice(Person(), llm)("Mira", [], None, [("Mira", SECRET)]), ("", True))
+        self.assertNotIn(SECRET, out.getvalue() + "\n".join(logs.output))
+        self.assertIn("RuntimeError", "\n".join(logs.output))
+
+    def test_a_database_error_over_what_was_said_names_only_its_kind(self):
+        with self.assertRaises(BeatFailed) as raised:
+            with _keeping_friends():
+                raise sqlite3.OperationalError(SECRET)
+        self.assertNotIn(SECRET, str(raised.exception))
+        self.assertIn("OperationalError", str(raised.exception))
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertTrue(raised.exception.__suppress_context__)
 
 
 class TestAdminOnlyPages(unittest.TestCase):

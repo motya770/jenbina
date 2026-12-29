@@ -113,7 +113,7 @@ def main():
                         person.name,
                         filter_name,
                     )
-                    render_timeline(items)
+                    render_timeline(items, host.friends.messages_by_id)
                 # Follow new rows, but leave the reader alone on a refresh
                 # that brought nothing new.
                 newest = (filter_name, len(items), items[-1].timestamp if items else None)

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
+from core.friends.contact import Contact
 from core.heartbeat.host import JenbinaHost
 from core.heartbeat.rhythm import ASLEEP, AWAKE, RhythmConfig
 from core.heartbeat.store import BeingStore
@@ -24,7 +25,7 @@ from core.memory.autobiography import (
 )
 from core.simulation_runner import moment_query, remember_moment
 from core.timeline import (
-    EventLog, LifeEventLog, make_action, make_body, make_goal, make_mood, make_move,
+    EventLog, LifeEventLog, make_contact, make_action, make_body, make_goal, make_mood, make_move,
     make_plan, make_sleep, make_thought, make_wake,
 )
 
@@ -104,6 +105,25 @@ class TestEpisodes(unittest.TestCase):
         self.assertGreater(e.importance, episode_from_event(at(action("Sit down", 50, 60), T0)).importance)
         quoted = episode_from_event(at(make_thought("rumination", 'Mira said "PLAYER-SPEECH" to me'), T0))
         self.assertNotIn("PLAYER-SPEECH", quoted.text)
+
+    def test_a_contact_is_the_sentence_at_its_place_weighed_by_the_answer(self):
+        def contact(answered):
+            return make_contact(Contact("minecraft:Mira", "Mira", "talk", delivered=True,
+                                        answered=answered, answers=1 if answered else 0), "the meadow")
+        e = episode_from_event(at(contact(True), T0), "Jenbina's House")
+        self.assertEqual(e.text, "I talked with Mira and got one answer.")
+        self.assertEqual((e.kind, e.place, e.importance), ("contact", "the meadow", 0.6))
+        self.assertIn("mira", e.keywords)
+        unanswered = episode_from_event(at(contact(False), T0))
+        self.assertEqual(unanswered.text, "I spoke to Mira but got no answer.")
+        self.assertEqual(unanswered.importance, 0.3)
+
+    def test_a_contact_counts_as_an_action_the_prompt_already_shows(self):
+        episodes = [episode(f"I did thing {i}.", T0 + timedelta(minutes=i)) for i in range(5)]
+        talk = episode("I talked with Mira and got one answer.", T0 + timedelta(minutes=9), kind="contact")
+        skipped = rank(episodes + [talk], "", T0 + timedelta(hours=1), 20, skip_recent_actions=2)
+        self.assertNotIn(talk, [e for e, _ in skipped])
+        self.assertEqual(len(skipped), 4)
 
     def test_a_first_visit_is_marked_once_and_home_never(self):
         events = [

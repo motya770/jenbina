@@ -9,7 +9,8 @@ import logging
 import time
 import json
 import re
-from contextlib import nullcontext
+import sqlite3
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
@@ -23,13 +24,14 @@ from core.environment.world_state import (
     get_world_state_summary,
 )
 from core.environment.location_system import PaloAltoLocationSystem, known_location_names
+from core.friends.contact import outcome_sentence
 from core.cognition.enhanced_action_decision_chain import create_meta_cognitive_action_chain
 from core.emotions.emotion_analysis_chain import analyze_emotion_impact
 from core.interaction.chat_handler import generate_proactive_message, history_context
 from core.connect import get_llm
 from core.planning.planning_system import StepEvidence, defer_reason, urgent_needs
 from core.heartbeat.rhythm import should_fall_asleep
-from core.heartbeat.store import address_name
+from core.heartbeat.store import NotOwner, address_name
 from core.learning.prediction import (
     NOTABLE_SURPRISE, Outcome as SeenOutcome, compare, full_needs, improved_needs, parse_prediction,
 )
@@ -73,6 +75,19 @@ class BeatAbandoned(RuntimeError):
 class BeatFailed(RuntimeError):
     """The beat produced no decision she could act on; the host counts it as
     a failed beat."""
+
+
+@contextmanager
+def _keeping_friends():
+    """A real world writes what is said to the friend tables. A write that
+    cannot be made ends the beat: nothing may claim a talk that is not there."""
+    try:
+        yield
+    except NotOwner as err:
+        raise BeatAbandoned("Her host stopped hosting her during this beat.") from err
+    except sqlite3.Error as err:
+        # Only the kind: the database's own message is not ours to vouch for.
+        raise BeatFailed(f"What was said could not be saved ({type(err).__name__}).") from None
 
 
 def usable_choice(action_response) -> str | None:
@@ -463,6 +478,36 @@ def remember_moment(person, now: datetime, query: str):
     return text, count, time.perf_counter() - started
 
 
+@dataclass(frozen=True)
+class Reading:
+    """Her needs on both sides of what an action did."""
+    needs_before: dict
+    needs_after: dict
+    satisfaction_before: float
+    satisfaction_after: float
+
+
+@dataclass(frozen=True)
+class Felt:
+    """Her emotions on both sides of what an action made her feel."""
+    before: dict
+    after: dict
+
+
+def credit_contact(needs, executor, action_key: str | None) -> Reading:
+    """Credit a contact with a friend and read her needs right before and right
+    after, with no wait in between, so that nothing else that happened to her
+    meanwhile is counted as the friend's doing."""
+    def read():
+        return {name: need.satisfaction for name, need in needs.needs.items()}, needs.get_overall_satisfaction()
+
+    needs_before, satisfaction_before = read()
+    if action_key:
+        executor(action_key)
+    needs_after, satisfaction_after = read()
+    return Reading(needs_before, needs_after, satisfaction_before, satisfaction_after)
+
+
 def check_prediction(prediction, needs_at_action: dict, needs_after_action: dict, performed: bool,
                      credited: bool, ceilings: dict):
     """``(outcome, comparison)`` of a prediction against what happened (pure).
@@ -547,7 +592,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             world such as MinecraftWorld) with world_memory (its saved dict);
             its perform is given her voice for a talk and still_hosting,
             still_hosting (callable; when it returns False the beat raises
-            BeatAbandoned instead of acting in a real world), world_state_factory
+            BeatAbandoned instead of acting in a real world), friends (the friend
+            tables as this owner writes them; without them she is offered no
+            talk there), world_state_factory
             (callable taking person_location and returning a WorldState, used
             instead of create_comprehensive_world_state; an evaluation replay
             passes one that reads its simulated clock), clock (callable giving
@@ -598,9 +645,11 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     scene = None
     if provider is not None:
         stage("arriving in the world…")
-        scene = provider.observe(
-            person, context.setdefault("world_memory", {}), context.get("sleep_config"), waiting=waiting,
-        )
+        with _keeping_friends():
+            scene = provider.observe(
+                person, context.setdefault("world_memory", {}), context.get("sleep_config"),
+                waiting=waiting, friends=context.get("friends"),
+            )
     print(f"{'='*60}")
     print(f"  ITERATION {iter_num}")
     print(f"{'='*60}")
@@ -873,6 +922,10 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     consequences = None
     matched_action = None
     fell_asleep = False
+    # A talk with a friend in a real world, and what it alone did to her. Both
+    # stay ``None`` for everything else, which is judged by the whole beat.
+    contact = None
+    reading = felt = None
     if held_back:
         action_response["held_back"] = True
         action_response["outcome"] = held_back_outcome(asimov_response)
@@ -888,14 +941,17 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         # Should she choose to talk with someone there, her lines are hers:
         # written by a voice that reads nothing told to her in private.
         from .environment.minecraft.conversation import Voice
-        outcome = provider.perform(
-            scene, chosen, person, context["world_memory"], waiting=waiting,
-            voice=Voice(person, llm_json_mode), keep_going=still_hosting,
-        )
+        with _keeping_friends():
+            outcome = provider.perform(
+                scene, chosen, person, context["world_memory"], waiting=waiting,
+                voice=Voice(person, llm_json_mode), keep_going=still_hosting,
+                friends=context.get("friends"),
+            )
         print(f"  World outcome ({'ok' if outcome.ok else 'not ok'}): {outcome.summary}")
         action_response["outcome"] = outcome.summary
         action_response["outcome_ok"] = outcome.ok
         matched_action = outcome.need_key
+        contact = getattr(outcome, "contact", None)
     else:
         # The decision says what it means; the sentence is read only when it does not.
         consequences = resolve_consequences(action_response)
@@ -917,16 +973,22 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             person.maslow_needs.get_need_satisfaction("sleep"),
             sleep_config,
         )
-        if fell_asleep:
-            print("  Falling asleep; sleep recovery will follow the clock")
-        elif matched_action:
-            effect_result = action_executor(matched_action)
-            print(f"  Action effect applied: {matched_action} -> satisfied {effect_result.get('satisfied_needs', {})}")
+        def credit(key):
+            effect_result = action_executor(key)
+            print(f"  Action effect applied: {key} -> satisfied {effect_result.get('satisfied_needs', {})}")
             if outcome is not None:
                 # Some effects carry a little hunger; in a real world only her body decides that.
                 provider.sync_body(person, outcome.observation or scene.observation)
-        else:
+
+        effect_key = None if fell_asleep else matched_action
+        if fell_asleep:
+            print("  Falling asleep; sleep recovery will follow the clock")
+        elif not matched_action:
             print(f"  No need-satisfaction mapping for action: {chosen}")
+        if contact is not None:
+            reading = credit_contact(person.maslow_needs, credit, effect_key)
+        elif effect_key:
+            credit(effect_key)
 
         # A talk in a real world was already recorded by the world, once, with who it was.
         talked_in_world = (outcome is not None and outcome.action is not None
@@ -954,7 +1016,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         # the clock later) or when a real world did not show her the result.
         if prediction is not None and not fell_asleep and not (outcome is not None and outcome.unseen):
             seen_outcome, prediction_check = check_prediction(
-                prediction, needs_at_action, person.get_needs_snapshot(),
+                prediction,
+                reading.needs_before if reading else needs_at_action,
+                reading.needs_after if reading else person.get_needs_snapshot(),
                 performed=outcome.ok if outcome is not None else True,
                 credited=matched_action is not None,
                 ceilings=need_ceilings(person.maslow_needs),
@@ -993,9 +1057,17 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         logger.warning("Emotion analysis failed after the action; no emotion adjustment this beat: %s", err)
         emotion_adjustments = {}
 
-    if emotion_adjustments:
+    if contact is not None:
+        # Read around the adjustments alone, with nothing waited for between.
+        felt_before = person.get_emotions_snapshot()
+        person.emotion_system.apply_adjustments(emotion_adjustments or {})
+        felt = Felt(felt_before, person.get_emotions_snapshot())
+    elif emotion_adjustments:
         person.emotion_system.apply_adjustments(emotion_adjustments)
-        record_mood(event_log, emotions_at_action, person.get_emotions_snapshot(), "action")
+
+    if emotion_adjustments:
+        record_mood(event_log, felt.before if felt else emotions_at_action,
+                    felt.after if felt else person.get_emotions_snapshot(), "action")
         print(f"  Emotions: " + ", ".join(f"{k}: {v:+.0f}" for k, v in emotion_adjustments.items()))
         _print_json("Emotion Adjustments", emotion_adjustments)
     else:
@@ -1020,7 +1092,15 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     sat_delta = satisfaction_after - satisfaction_at_action
     state_response = summarize_state_change(needs_at_action, needs_after, satisfaction_at_action, satisfaction_after)
     chosen_action = chosen
-    record_action(event_log, action_response, satisfaction_at_action, satisfaction_after, world_summary)
+    # A contact put its own event on the timeline, together with the talk.
+    if contact is None:
+        record_action(event_log, action_response, satisfaction_at_action, satisfaction_after, world_summary)
+    # What the action did, as learning, goals and plans see it.
+    if reading is None:
+        reading = Reading(needs_at_action, needs_after, satisfaction_at_action, satisfaction_after)
+    if felt is None:
+        felt = Felt(emotions_at_action, emotions_after)
+    done = chosen_action if contact is None else outcome_sentence(contact)
     record_surprise(event_log, chosen, prediction, seen_outcome, prediction_check, NOTABLE_SURPRISE)
     world_ctx = {
         "location": world_summary.get("location", {}).get("name", "unknown"),
@@ -1044,21 +1124,22 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     if person.learning_system is not None and not held_back:
         print(f"  Recording experience...")
         experience = person.learning_system.record_experience(
-            action_taken=chosen_action,
+            action_taken=done,
             action_reasoning=reasoning,
-            needs_before=needs_at_action,
-            needs_after=needs_after,
-            emotions_before=emotions_at_action,
-            emotions_after=emotions_after,
+            needs_before=reading.needs_before,
+            needs_after=reading.needs_after,
+            emotions_before=felt.before,
+            emotions_after=felt.after,
             world_context=world_ctx,
-            overall_satisfaction_before=satisfaction_at_action,
-            overall_satisfaction_after=satisfaction_after,
+            overall_satisfaction_before=reading.satisfaction_before,
+            overall_satisfaction_after=reading.satisfaction_after,
             goal_ids=action_response.get("goal_ids"),
             plan_step=action_response.get("plan_step"),
             lesson_ids=action_response.get("lesson_ids"),
             prediction=prediction if prediction_check is not None else None,
             outcome=seen_outcome,
             comparison=prediction_check,
+            failed=contact is not None and not contact.answered,
         )
 
         delta_icon = "UP" if sat_delta >= 0 else "DOWN"
@@ -1092,7 +1173,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             step_before = person.planning_system.get_current_step()
             step_result = person.planning_system.evaluate_step(
                 experience, plan_evidence(action_response, matched_action, outcome,
-                                          context.get("jenbina_location"), urgent_needs(person.maslow_needs, needs_at_action)),
+                                          context.get("jenbina_location"),
+                                          urgent_needs(person.maslow_needs, reading.needs_before)),
             )
             plan_progress = person.planning_system.last_evaluation
             if step_before:
@@ -1154,10 +1236,10 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     if getattr(person, "self_narrative", None) is not None and not held_back:
         if experience is None:
             experience = SimpleNamespace(
-                action_taken=chosen_action,
+                action_taken=done,
                 action_reasoning=reasoning,
-                overall_satisfaction_before=satisfaction_at_action,
-                overall_satisfaction_after=satisfaction_after,
+                overall_satisfaction_before=reading.satisfaction_before,
+                overall_satisfaction_after=reading.satisfaction_after,
                 timestamp=time.time(),
             )
             lessons_for_identity = []
@@ -1196,10 +1278,19 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     # Proactive message check (headless)
     # ==================================================================
     proactive_sent_to = None
+    still_hosting = context.get("still_hosting")
+
+    def make_sure_she_is_still_ours():
+        # The beat may have outlived its host's claim on her; then she is not
+        # this process's to speak for.
+        if still_hosting is not None and not still_hosting():
+            raise BeatAbandoned("Her host stopped hosting her during this beat.")
+
     try:
         target = context.get("proactive_target")
         triggers = _check_proactive_triggers(person, target[1]) if target is not None else None
         if triggers:
+            make_sure_she_is_still_ours()
             user_id, person_key = target
             recent_actions_for_msg, world_context_for_msg = history_context(
                 context.get("simulation_history", [])
@@ -1220,6 +1311,7 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 world_context=world_context_for_msg,
             )
             if message:
+                make_sure_she_is_still_ours()
                 person.send_message(person_key, message, "proactive")
                 if person.social_cognition is not None:
                     person.social_cognition.get_or_create_model(person_key).last_proactive_at = datetime.now()
@@ -1228,6 +1320,8 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
                 if user_db is not None:
                     user_db.store_message(user_id, "Jenbina", message, "proactive_message")
                 print(f"  Proactive message sent ({len(message)} chars)")
+    except BeatAbandoned:
+        raise
     except Exception as e:
         print(f"  Proactive message check failed: {e}")
 

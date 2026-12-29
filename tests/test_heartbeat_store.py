@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
-from core.heartbeat.store import BeingStore, address_name, make_owner_id, owner_is_dead
+from core.heartbeat.store import BeingStore, NotOwner, address_name, make_owner_id, owner_is_dead
 from core.timeline import EventLog, LifeEventLog, make_wake
 
 
@@ -276,6 +276,57 @@ class TestStateAndEvents(StoreTestCase):
             store.get_events.side_effect = None
             store.get_events.return_value = [{"kind": "wake"}]
             self.assertEqual(log.recent(), [])
+
+
+class TestOwned(StoreTestCase):
+    OWNER = "hostA:1:aa"
+
+    def test_only_the_owner_gets_the_transaction(self):
+        for owner in (self.OWNER, ""):
+            with self.assertRaises(NotOwner):
+                with self.store.owned(owner):
+                    pass
+        self.store.acquire_lease(self.OWNER, T0, STALE)
+        with self.store.owned(self.OWNER) as conn:
+            self.store.insert_event(conn, "thought", "Mine", {"a": 1}, T0)
+        with self.assertRaises(NotOwner):
+            with self.store.owned("hostB:2:bb"):
+                pass
+        self.store.release_lease(self.OWNER)
+        for owner in (self.OWNER, ""):
+            with self.assertRaises(NotOwner):
+                with self.store.owned(owner):
+                    pass
+        self.assertEqual([(e["title"], e["detail"]) for e in self.store.get_events()], [("Mine", {"a": 1})])
+
+    def test_it_holds_the_writer_lock_and_rolls_back_on_any_error(self):
+        self.store.acquire_lease(self.OWNER, T0, STALE)
+        for error in (ValueError, KeyboardInterrupt):
+            with self.assertRaises(error):
+                with self.store.owned(self.OWNER) as conn:
+                    other = sqlite3.connect(self.db_path, timeout=0)
+                    try:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            other.execute("BEGIN IMMEDIATE")
+                    finally:
+                        other.close()
+                    self.store.insert_event(conn, "thought", "Half done", None, T0)
+                    raise error()
+        self.assertEqual(self.store.get_events(), [])
+
+    def test_an_event_written_as_the_owner(self):
+        self.store.acquire_lease(self.OWNER, T0, STALE)
+        first = self.store.store_event("thought", "Mine", owner=self.OWNER, created_at=T0)
+        with self.assertRaises(NotOwner):
+            self.store.store_event("thought", "Not mine", owner="hostB:2:bb")
+        self.assertEqual([(e["id"], e["title"]) for e in self.store.get_events()], [(first, "Mine")])
+
+    def test_who_owns_her(self):
+        self.assertEqual(self.store.lease_owner(), "")
+        self.store.acquire_lease(self.OWNER, T0, STALE)
+        self.assertEqual(self.store.lease_owner(), self.OWNER)
+        self.store.release_lease(self.OWNER)
+        self.assertEqual(self.store.lease_owner(), "")
 
 
 class TestPeople(StoreTestCase):

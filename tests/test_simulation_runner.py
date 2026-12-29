@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(os.path.dirname(__file__))
 
 from core.person.person import Person
 from core.heartbeat.rhythm import RhythmConfig
@@ -490,6 +491,169 @@ class TestAfterTheAction(HeadlessFixture):
         self.run_iteration()
         experience = self.person.learning_system.experiences[-1]
         self.assertAlmostEqual(experience.needs_before["love"], 95.0, delta=0.5)
+
+
+class TalkingWorld:
+    """A real world whose one act is a talk that ended as ``contact``.
+    ``meanwhile`` happens during it, as a chat answered then would."""
+    skip_needs = ("hunger",)
+
+    def __init__(self, contact, meanwhile=None):
+        self.contact = contact
+        self.meanwhile = meanwhile
+
+    def observe(self, person, memory, sleep_config=None, waiting=None, friends=None):
+        from core.environment.minecraft import build_scene
+        from test_minecraft_world import HOME, NOON, observation
+        return build_scene(observation(), HOME, NOON)
+
+    def perform(self, scene, chosen, person, memory, **kwargs):
+        from core.environment.minecraft import Outcome, WorldAction
+        from core.friends.contact import outcome_sentence
+        if self.meanwhile is not None:
+            self.meanwhile()
+        contact = self.contact
+        action = WorldAction("Talk with Mira", "talk", "socialize", {"player": "Mira"})
+        return Outcome(contact.answered, outcome_sentence(contact), "socialize" if contact.answered else None,
+                       action, place=scene.place, contact=contact)
+
+    def sync_body(self, person, observation, now=None):
+        pass
+
+
+class TestContactCredit(HeadlessFixture):
+    """A talk is credited for what it did and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        from core.goals.goal_system import Goal
+        from core.learning.learning_system import Lesson
+        from core.planning.planning_system import Plan, PlanStep
+        self.check_triggers.return_value = None
+        self.person.update_all_needs.side_effect = (
+            lambda skip_needs=(): Person.update_all_needs(self.person, skip_needs=skip_needs, now=self.now))
+        for name in ("friendship", "respect"):
+            self.need(name).satisfaction = 40.0
+        self.person.emotion_system.emotions["joy"].intensity = 30.0
+        self.goal = Goal("Be respected", "long_term", ["respect"], [])
+        self.person.goal_system.goals = [self.goal]
+        self.lesson = Lesson("Talking helps", "action_outcome", "when lonely", "talk with someone")
+        self.person.learning_system.lessons = [self.lesson]
+        self.step = PlanStep("talk with someone", "talk", "company", status="active",
+                             action_category="socialize")
+        # A second step, so that one step done does not finish the plan and advance its goal.
+        self.person.planning_system.plans = [
+            Plan("Be respected", 0, [self.step, PlanStep("go further", "", "")], status="active")]
+        self.person.planning_system.check_for_replan = lambda **k: None
+        self.decision = {"chosen_action": "Talk with Mira", "reasoning": "company",
+                         "goal_ids": [self.goal.id], "lesson_ids": [self.lesson.id], "plan_step": "follow"}
+        self.action.return_value = dict(self.decision)
+
+    def need(self, name):
+        return self.person.maslow_needs.needs[name]
+
+    def predict(self, *improves):
+        self.action.return_value = dict(self.decision, prediction={"improves": list(improves), "chance": 0.9})
+
+    def beat(self, answers=1, meanwhile=None):
+        from core.friends.contact import Contact
+        contact = Contact("minecraft:Mira", "Mira", "talk", delivered=True, answered=answers > 0, answers=answers)
+        self.context.update(world_provider=TalkingWorld(contact, meanwhile), world_memory={})
+        return self.run_iteration()
+
+    @property
+    def experience(self):
+        return self.person.learning_system.experiences[-1]
+
+    def rise(self):
+        """What a chat with a person, answered meanwhile, did to her."""
+        self.need("respect").satisfaction += 30
+        self.person.emotion_system.emotions["joy"].intensity += 20
+
+    def assert_the_rise_is_not_hers_to_learn_from(self, result):
+        self.assertEqual(self.experience.needs_delta["respect"], 0)
+        self.assertGreater(self.experience.needs_delta["friendship"], 0)
+        self.assertEqual(self.goal.progress, 0.0)
+        self.assertFalse(result["prediction_check"]["held"])
+        self.assertEqual(result["prediction_check"]["outcome"]["performed"], True)
+        self.assertNotIn("respect", result["prediction_check"]["outcome"]["improved"])
+        self.assertLess(self.lesson.confidence, self.confidence)
+        self.assertLess(self.experience.emotions_delta["joy"], 20)
+
+    def test_a_chat_during_a_talk_is_not_the_friends_doing(self):
+        self.predict("respect")
+        self.confidence = self.lesson.confidence
+        result = self.beat(meanwhile=self.rise)
+        self.assert_the_rise_is_not_hers_to_learn_from(result)
+        self.assertGreater(self.need("respect").satisfaction, 65)     # she keeps it all the same
+
+    def test_a_chat_while_she_takes_in_how_it_felt_is_not_either(self):
+        self.predict("respect")
+        self.confidence = self.lesson.confidence
+
+        def analyse(**kwargs):
+            self.rise()
+            return {"joy": 4}
+
+        with patch("core.simulation_runner.analyze_emotion_impact", side_effect=analyse):
+            result = self.beat()
+        self.assert_the_rise_is_not_hers_to_learn_from(result)
+        self.assertAlmostEqual(self.experience.emotions_delta["joy"], 4, delta=0.5)
+        mood = next(e for e in self.context["event_log"].recent() if e.kind == "mood")
+        before, after = mood.detail["changes"]["joy"]
+        self.assertAlmostEqual(after - before, 4, delta=0.5)
+        self.assertGreater(self.need("respect").satisfaction, 65)
+        self.assertGreater(self.person.emotion_system.emotions["joy"].intensity, 50)
+        self.assertEqual(self.step.status, "completed")          # by the talk: it was answered
+
+    def test_a_beat_without_a_talk_counts_the_whole_beat_as_before(self):
+        def analyse(**kwargs):
+            self.rise()
+            return {"joy": 4}
+
+        with patch("core.simulation_runner.analyze_emotion_impact", side_effect=analyse):
+            self.run_iteration()
+        self.assertGreater(self.experience.needs_delta["respect"], 25)
+
+    def test_the_experience_says_what_happened(self):
+        self.beat()
+        self.assertEqual(self.experience.action_taken, "I talked with Mira and got one answer.")
+
+    def test_an_unanswered_talk_is_a_failure(self):
+        for predicted in (False, True):
+            with self.subTest(predicted=predicted):
+                if predicted:
+                    self.predict("friendship")
+                confidence = self.lesson.confidence
+                result = self.beat(answers=0)
+                self.assertEqual(self.experience.needs_delta["friendship"], 0)
+                self.assertEqual(self.experience.overall_satisfaction_after,
+                                 self.experience.overall_satisfaction_before)
+                self.assertLess(self.lesson.confidence, confidence)
+                self.assertEqual(self.step.status, "active")
+                self.assertEqual(self.goal.progress, 0.0)
+                if predicted:
+                    self.assertFalse(result["prediction_check"]["held"])
+
+    def test_a_contact_is_not_also_an_action_event(self):
+        # The world writes the contact's own event, with the talk (TestBeatWithCompany).
+        self.beat()
+        self.assertNotIn("action", [e.kind for e in self.context["event_log"].recent()])
+
+
+class TestCreditContact(unittest.TestCase):
+    def test_it_reads_right_before_and_right_after_the_credit(self):
+        from core.needs.maslow_needs import MaslowNeedsSystem
+        from core.needs.maslow_decision_chain import create_maslow_action_executor
+        from core.simulation_runner import credit_contact
+        needs = MaslowNeedsSystem()
+        needs.needs["friendship"].satisfaction = 40.0
+        reading = credit_contact(needs, create_maslow_action_executor(needs), "socialize")
+        self.assertEqual((reading.needs_before["friendship"], reading.needs_after["friendship"]), (40.0, 70.0))
+        self.assertGreater(reading.satisfaction_after, reading.satisfaction_before)
+        nothing = credit_contact(needs, create_maslow_action_executor(needs), None)
+        self.assertEqual(nothing.needs_before, nothing.needs_after)
+        self.assertEqual(nothing.satisfaction_before, nothing.satisfaction_after)
 
 
 class TestSleepGate(HeadlessFixture):

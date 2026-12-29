@@ -13,6 +13,8 @@ from typing import Any, Callable, Iterator
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from core.friends.move import move_once
+from core.friends.store import FriendStore
 from core.cognition.meta_cognition import MetaCognitiveSystem
 from core.heartbeat.adoption import adopt_existing
 from core.heartbeat.being import build_person
@@ -32,6 +34,10 @@ logger = logging.getLogger("jenbina.heartbeat")
 
 # How long interpreter exit waits for the mind lock before abandoning a beat.
 EXIT_PATIENCE_SECONDS = 3.0
+PULSE_THREAD = "jenbina-pulse"
+PULSE_JOIN_SECONDS = 5.0      # the longest stop() waits for a pulse to end
+# Renews the lease for one moment taken by a host that runs no threads.
+MOMENT_PULSE_THREAD = "jenbina-moment-pulse"
 
 
 class NotHostingError(RuntimeError):
@@ -64,6 +70,14 @@ def process_host(build: Callable[[], "JenbinaHost"]) -> "JenbinaHost":
             host = build()
             sys.__dict__[_PROCESS_HOST] = host
         return host
+
+
+@dataclass(frozen=True)
+class Tenure:
+    """One takeover of her, from winning the lease to losing it. Whatever can
+    outlive it is tied to it, not to the host, which may win her again."""
+    owner: str
+    stop: threading.Event
 
 
 @dataclass
@@ -185,11 +199,22 @@ class JenbinaHost:
             if meta_cognitive_system is None else meta_cognitive_system
         )
         self.config = config if config is not None else RhythmConfig.from_env()
-        self.owner = owner if owner is not None else make_owner_id()
+        # ``owner`` names the first takeover only; every later one has a new id.
+        self._next_owner = owner if owner is not None else make_owner_id()
+        self._tenure: Tenure | None = None
+        # Held while a tenure is checked and changed. Reentrant: stop() may run
+        # on a thread a Ctrl-C interrupted anywhere.
+        self._tenure_lock = threading.RLock()
+        self._stopping = 0
+        # Held by a whole pass, after-pass work included, and always taken
+        # before the mind lock. Never waited for.
+        self._pass_lock = threading.Lock()
         self.adopt_user_id = adopt_user_id
         # A real world she lives in (see core/environment/minecraft); None
         # keeps the described Palo Alto world.
         self.world_provider = world_provider
+        # The one place a friend's words are kept; a beat writes it as its owner.
+        self.friends = FriendStore(store)
         self.person: Person
         self.situation = Situation.fresh(clock())
         self.event_log = LifeEventLog(store)
@@ -208,7 +233,6 @@ class JenbinaHost:
         self._step_requested = False
         self._stage = "idle"
         self._people = {}
-        self._stop = threading.Event()
         self._threads = []
         self._start_lock = threading.Lock()
         self._atexit_registered = False
@@ -216,13 +240,51 @@ class JenbinaHost:
         self._alive_lock = threading.Lock()
         self._last_alive = None
         self._pending_gap = None
-        # Set under the mind lock; she is logged out once it has been let go.
-        self._leave_asked = False
+        # Set under the mind lock to the owner id that asked; she is logged out
+        # once it has been let go.
+        self._leave_asked: str | None = None
         # (day, until) of a day to look back on, asked for under the mind lock
         # and done once it has been let go (see _look_back_if_asked).
         self._look_back_asked = None
         # A sleepless being looks back once per day at the day boundary.
         self._boundary_day_tried = None
+
+    @property
+    def owner(self) -> str:
+        """The id she is hosted under now, else the one the next start will use."""
+        tenure = self._tenure
+        return tenure.owner if tenure is not None else self._next_owner
+
+    def _current(self, tenure: Tenure | None) -> bool:
+        return tenure is not None and tenure is self._tenure and self.hosting
+
+    def _still_has(self, tenure: Tenure) -> bool:
+        """Whether ``tenure`` is current and her lease says so too, so that a
+        takeover nobody has noticed yet counts at once."""
+        if not self._current(tenure):
+            return False
+        try:
+            holder = self.store.lease_owner()
+        except Exception:
+            # Not proof that another process has her; writes are fenced anyway.
+            logger.exception("Could not read Jenbina's process lease.")
+            return True
+        if holder == tenure.owner:
+            return True
+        if holder:
+            self._lost_lease(tenure)
+        return False
+
+    def _end_tenure(self, tenure: Tenure | None) -> bool:
+        """End ``tenure`` if it is the current one."""
+        with self._tenure_lock:
+            if tenure is None or tenure is not self._tenure:
+                return False
+            self.hosting = False
+            self._tenure = None
+            self._next_owner = make_owner_id()
+            tenure.stop.set()
+            return True
 
     def _watch(self, llm) -> None:
         """Attach the lock-releasing callback to an LLM the beats use."""
@@ -241,18 +303,34 @@ class JenbinaHost:
             return self._start(threads)
 
     def _start(self, threads: bool) -> bool:
-        if not self.hosting:
-            self._stop.set()
-            self._join_threads()
+        if self.hosting:
+            return True
+        if self._stopping:
+            return False
+        if not self._pass_lock.acquire(blocking=False):
+            logger.warning("Jenbina's last moment here has not ended yet; not starting until it has.")
+            return False
+        try:
+            return self._take_her(threads)
+        finally:
+            self._pass_lock.release()
+
+    def _take_her(self, threads: bool) -> bool:
         with self.lock:
             if self.hosting:
                 return True
+            if self._stopping:
+                return False
             now = self.clock()
-            lease = self.store.acquire_lease(self.owner, now, self.config.lease_stale_after)
+            owner = self._next_owner
+            lease = self.store.acquire_lease(owner, now, self.config.lease_stale_after)
             if not lease.acquired:
                 self._holder = lease.holder
                 return False
             try:
+                # Before she is loaded or anything is answered: what was saved
+                # before the friend tables existed is moved into them, once.
+                move_once(self.store, owner, now)
                 saved = self.store.load_state()
                 if saved is None:
                     person, situation, _ = adopt_existing(
@@ -267,7 +345,7 @@ class JenbinaHost:
                     situation = Situation.from_dict(saved[1], now)
             except Exception:
                 # A failed restore must never reach save(), including via stop().
-                self.store.release_lease(self.owner)
+                self.store.release_lease(owner)
                 raise
             self.person = person
             self.person.autobiography = self.autobiography
@@ -278,13 +356,19 @@ class JenbinaHost:
             self._holder = None
             self._last_alive = lease.previous_renewed_at or now
             self._pending_gap = None
-            self._stop = threading.Event()
-            self.hosting = True
+            tenure = Tenure(owner, threading.Event())
+            # What she records from now on is written only while she is ours.
+            self.event_log = LifeEventLog(self.store, owner=owner)
+            with self._tenure_lock:
+                self._tenure = tenure
+                self.hosting = True
+            # Threads of an earlier tenure end by themselves.
+            self._threads = []
             self._start_world()
             if threads:
                 self._register_stop()
-                self._start_thread(self._heart_loop, "jenbina-heart")
-                self._start_thread(self._pulse_loop, "jenbina-pulse")
+                self._start_thread(self._heart_loop, "jenbina-heart", tenure)
+                self._start_thread(self._pulse_loop, PULSE_THREAD, tenure)
             return True
 
     def _register_stop(self) -> None:
@@ -292,15 +376,22 @@ class JenbinaHost:
             atexit.register(self.stop, EXIT_PATIENCE_SECONDS)
             self._atexit_registered = True
 
-    def _start_thread(self, target, name: str) -> None:
-        thread = threading.Thread(target=target, name=name, daemon=True)
+    def _start_thread(self, target, name: str, tenure: Tenure) -> None:
+        thread = threading.Thread(target=target, args=(tenure,), name=name, daemon=True)
         self._threads.append(thread)
         thread.start()
 
     def _join_threads(self, timeout: float | None = None) -> None:
         for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(timeout)
+            if thread is threading.current_thread():
+                continue
+            limit = timeout
+            if thread.name == PULSE_THREAD:
+                # The pulse may be waiting for a lock that this thread held when
+                # a signal interrupted it, so it is never waited for without
+                # end. The lease fences whatever it writes afterwards.
+                limit = PULSE_JOIN_SECONDS if timeout is None else min(timeout, PULSE_JOIN_SECONDS)
+            thread.join(limit)
         self._threads = []
 
     def stop(self, patience: float | None = None) -> None:
@@ -309,87 +400,131 @@ class JenbinaHost:
         With ``patience`` (seconds) it does not wait for a beat in flight: that
         beat's unsaved work is abandoned and the lease is still released, so
         quitting the process never hangs behind a minute of LLM calls.
+
+        It may run on a thread a Ctrl-C interrupted, so it waits for no lock
+        that thread could hold unless the lock is reentrant, and only so long
+        for a pulse that may be waiting for one.
         """
-        self._stop.set()
-        # Never join a heart thread while holding the lock it may be waiting for.
-        self._join_threads(patience)
+        with self._tenure_lock:
+            self._stopping += 1
         try:
-            # Whatever happens below, she is not left standing in a running
-            # world. Only a host that still has her may log her out: once this
-            # one has stopped, the session there may belong to the next host.
-            if self.hosting:
-                self._leave_world()
-            self._stop_hosting(patience)
+            tenure = self._tenure
+            if tenure is not None:
+                tenure.stop.set()
+            # Never join a heart thread while holding the lock it may be waiting for.
+            self._join_threads(patience)
+            try:
+                # Whatever happens below, she is not left standing in a running
+                # world. Only a host that still has her may log her out: once this
+                # one has stopped, the session there may belong to the next host.
+                if self.hosting:
+                    self._leave_world()
+                self._stop_hosting(patience)
+            finally:
+                # Last, and every time: only what this process started is stopped.
+                self._stop_world()
         finally:
-            # Last, and every time: only what this process started is stopped.
-            self._stop_world()
+            with self._tenure_lock:
+                self._stopping -= 1
 
     def _stop_hosting(self, patience: float | None) -> None:
         if not self.lock.acquire(timeout=-1 if patience is None else patience):
-            if self.hosting:
-                # hosting = False first, so the beat in flight cannot save.
-                self.hosting = False
+            tenure = self._tenure
+            # Ended first, so the beat in flight cannot save.
+            if self._end_tenure(tenure):
                 try:
-                    self.store.renew_lease(self.owner, self.clock())
+                    self.store.renew_lease(tenure.owner, self.clock())
                 finally:
-                    self.store.release_lease(self.owner)
+                    self.store.release_lease(tenure.owner)
             return
         try:
-            if not self.hosting:
+            tenure = self._tenure
+            if not self._current(tenure):
                 return
             try:
                 self.save()
-                if self.hosting:
-                    self.store.renew_lease(self.owner, self.clock())
+                if self._current(tenure):
+                    self.store.renew_lease(tenure.owner, self.clock())
             finally:
-                self.store.release_lease(self.owner)
-                self.hosting = False
+                try:
+                    self.store.release_lease(tenure.owner)
+                finally:
+                    # Also when that failed: her heart has stopped, so this
+                    # host must not go on saying that it has her.
+                    self._end_tenure(tenure)
         finally:
             self.lock.release()
 
     def run_forever(self) -> None:
-        if not self.hosting:
+        tenure = self._tenure
+        if not self._current(tenure):
             return
         self._register_stop()
-        self._start_thread(self._pulse_loop, "jenbina-pulse")
+        self._start_thread(self._pulse_loop, PULSE_THREAD, tenure)
         try:
-            self._heart_loop()
+            self._heart_loop(tenure)
         finally:
-            self.stop()
+            if self._tenure is tenure:
+                self.stop()
 
-    def _heart_loop(self) -> None:
+    def _heart_loop(self, tenure: Tenure) -> None:
         # One failed pass must not end her heart. A lost lease or a stop
-        # request sets ``_stop``, which this loop still obeys.
-        while not self._stop.wait(self.config.loop_period_seconds):
+        # request sets the tenure's event, which this loop still obeys.
+        while not tenure.stop.wait(self.config.loop_period_seconds):
             try:
                 self.tick()
             except Exception:  # noqa: BLE001 - keep beating; the next pass retries
                 logger.exception("Jenbina's heart pass raised; her heart keeps beating.")
 
-    def _pulse_loop(self) -> None:
-        while not self._stop.wait(self.config.loop_period_seconds):
-            self.pulse()
+    def _pulse_loop(self, tenure: Tenure) -> None:
+        while not tenure.stop.wait(self.config.loop_period_seconds):
+            self.pulse(tenure)
 
-    def _lost_lease(self) -> None:
-        self.hosting = False
-        self._stop.set()
-        logger.error("Jenbina's host lost its process lease (%s).", self.owner)
+    @contextmanager
+    def _pulsing_for_a_moment(self) -> Iterator[None]:
+        """Keep the lease renewed while a host that runs no pulse of its own
+        takes a moment."""
+        tenure = self._tenure
+        if tenure is None or any(t.name == PULSE_THREAD and t.is_alive() for t in list(self._threads)):
+            yield
+            return
+        done = threading.Event()
 
-    def pulse(self) -> bool:
-        if not self.hosting:
+        def renew() -> None:
+            while not done.wait(self.config.loop_period_seconds) and not tenure.stop.is_set():
+                self.pulse(tenure)
+
+        thread = threading.Thread(target=renew, name=MOMENT_PULSE_THREAD, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
+    def _lost_lease(self, tenure: Tenure | None = None) -> None:
+        tenure = tenure if tenure is not None else self._tenure
+        if self._end_tenure(tenure):
+            logger.error("Jenbina's host lost its process lease (%s).", tenure.owner)
+
+    def pulse(self, tenure: Tenure | None = None) -> bool:
+        tenure = tenure if tenure is not None else self._tenure
+        if not self._current(tenure):
             return False
         now = self.clock()
         try:
-            renewed = self.store.renew_lease(self.owner, now)
+            renewed = self.store.renew_lease(tenure.owner, now)
         except Exception:
             # A storage hiccup is not proof that another process owns her. Saves
             # are fenced by the lease, so keep hosting and let the next pulse retry.
             logger.exception("Could not renew Jenbina's process lease; will retry.")
             return True
+        if not self._current(tenure):
+            return False                  # it ended while the database was asked
         if renewed:
             self._mark_alive(now)
             return True
-        self._lost_lease()
+        self._lost_lease(tenure)
         return False
 
     def _mark_alive(self, now: datetime) -> None:
@@ -407,11 +542,16 @@ class JenbinaHost:
             self._absorb_gap(gap, now)
 
     def tick(self) -> Step:
+        if not self._pass_lock.acquire(blocking=False):
+            return Step(WAIT, "busy")
         try:
-            return self._tick()
+            try:
+                return self._tick()
+            finally:
+                self._leave_world_if_asked()
+                self._look_back_if_asked()
         finally:
-            self._leave_world_if_asked()
-            self._look_back_if_asked()
+            self._pass_lock.release()
 
     def _tick(self) -> Step:
         try:
@@ -448,6 +588,8 @@ class JenbinaHost:
             return Step(WAIT, "error")
 
     def _beat(self, now: datetime) -> bool:
+        # The beat keeps this tenure to its end, whatever the host does meanwhile.
+        tenure = self._tenure
         s = self.situation
         s.last_beat_at = now
         today = now.date().isoformat()
@@ -461,12 +603,15 @@ class JenbinaHost:
             context = {
                 "simulation_history": s.history, "jenbina_location": s.location,
                 "debug_iterations": self.debug_iterations, "user_db": self.user_db,
+                # The log of this tenure (see _take_her): it writes nothing
+                # once somebody else has her.
                 "event_log": self.event_log, "status": _StatusSink(self),
                 "sleep_config": self.config, "waiting": self._llm_wait.waiting,
                 "world_provider": self.world_provider, "world_memory": s.world,
+                "friends": self.friends.as_owner(tenure.owner),
                 # The mind lock is let go during a beat's waits, so this host
                 # can stop in the middle of one; she must not act after that.
-                "still_hosting": lambda: self.hosting,
+                "still_hosting": lambda: self._still_has(tenure),
                 "proactive_target": choose_outreach_target(self.person, self.store.people(), now),
                 "clock": self.clock,
             }
@@ -496,7 +641,7 @@ class JenbinaHost:
                 "state_response": result["state_response"],
             }
             s.location = context["jenbina_location"]
-            if result.get("fell_asleep"):
+            if result.get("fell_asleep") and self._current(tenure):
                 self._fall_asleep(finished_at, "chose")
             succeeded = True
         except Exception:
@@ -508,15 +653,15 @@ class JenbinaHost:
             self._llm_wait.retake()
             self._beat_thread = None
             self._keep_reflection()
-            if not self.hosting:
-                # Abandoned mid-beat: a call to the world that was already
-                # under way may have left her logged in there.
-                self._leave_asked = True
             del self.debug_iterations[:-self.config.debug_limit]
             self._busy, self._stage = False, "idle"
-            if self.hosting:
+            if self._current(tenure):
                 self._note_body(self.clock())
-            self.save()
+            self.save(tenure)
+            if not self._current(tenure):
+                # Abandoned mid-beat: a call to the world that was already
+                # under way may have left her logged in there.
+                self._leave_asked = tenure.owner
         return succeeded
 
     def _restore_reflection(self) -> None:
@@ -574,16 +719,27 @@ class JenbinaHost:
                 logger.exception("Could not take Jenbina out of her world.")
 
     def _leave_world_if_asked(self) -> None:
-        """Log her out if that was asked for while the mind lock was held."""
-        if self._leave_asked:
-            self._leave_asked = False
+        """Log her out if that was asked for while the mind lock was held.
+
+        Only while nobody else has her: otherwise the session in the world may
+        be her next host's.
+        """
+        asked, self._leave_asked = self._leave_asked, None
+        if asked is None:
+            return
+        try:
+            holder = self.store.lease_owner()
+        except Exception:
+            logger.exception("Could not read Jenbina's process lease.")
+            holder = asked if self.hosting else None
+        if holder in ("", asked):
             self._leave_world()
 
     def _fall_asleep(self, now: datetime, reason: str) -> None:
         # Asleep she is not in the world, however she came to fall asleep. The
         # logout itself waits until the mind lock is free, so a stalled world
         # cannot hold up a message to her.
-        self._leave_asked = True
+        self._leave_asked = self.owner
         s = self.situation
         same_sleep = (
             s.woken_by_message_at is not None
@@ -616,7 +772,8 @@ class JenbinaHost:
         while the LLM answers. Any failure is logged and the day's episodes
         are carried into the next summary; it never stops her heart."""
         asked, self._look_back_asked = self._look_back_asked, None
-        if asked is None or not self.hosting:
+        tenure = self._tenure
+        if asked is None or not self._current(tenure):
             return
         day, until = asked
         try:
@@ -631,10 +788,10 @@ class JenbinaHost:
             logger.warning("Jenbina's look back on %s had no usable summary; trying again next time.", day)
             return
         with self.lock:
-            if not self.hosting:
+            if not self._current(tenure):
                 return
             try:
-                kept = self.autobiography.keep(summary, owner=self.owner)
+                kept = self.autobiography.keep(summary, owner=tenure.owner)
             except Exception as err:  # noqa: BLE001 - nothing was kept: the day is carried over
                 logger.warning("Jenbina could not keep her look back on %s; it will be part of "
                                "the next summary: %s: %s", day, type(err).__name__, err)
@@ -646,7 +803,7 @@ class JenbinaHost:
                 narrative = getattr(self.person, "self_narrative", None)
                 if narrative is not None and summary.learned:
                     narrative.integrate_reflection(summary.learned)
-                self.save()
+                self.save(tenure)
             except Exception:  # noqa: BLE001 - the summary itself is kept
                 logger.exception("Jenbina kept her look back on %s but could not finish "
                                  "recording it.", day)
@@ -782,11 +939,17 @@ class JenbinaHost:
         """Take one moment now. Returns "done", "failed", "asleep" (she was
         asleep, or her collapsed body fell asleep instead), "daily_cap",
         "busy" or "not_hosting"."""
+        if not self._pass_lock.acquire(blocking=False):
+            return "busy"
         try:
-            return self._step_once()
+            with self._pulsing_for_a_moment():
+                try:
+                    return self._step_once()
+                finally:
+                    self._leave_world_if_asked()
+                    self._look_back_if_asked()
         finally:
-            self._leave_world_if_asked()
-            self._look_back_if_asked()
+            self._pass_lock.release()
 
     def _step_once(self) -> str:
         with self.lock:
@@ -818,12 +981,16 @@ class JenbinaHost:
                 user_id, user.get("display_name"), taken=lambda key: holds_key(self.person, key))
         return self._people[user_id]
 
-    def save(self) -> None:
+    def save(self, tenure: Tenure | None = None) -> None:
+        """Save her while she is ours; with ``tenure``, only while that one is."""
         with self.lock:
-            if self.hosting and not self.store.save_state(
-                self.person.serialize(), self.situation.to_dict(), owner=self.owner,
+            current = self._tenure
+            if not self._current(current) or (tenure is not None and tenure is not current):
+                return
+            if not self.store.save_state(
+                self.person.serialize(), self.situation.to_dict(), owner=current.owner,
             ):
-                self._lost_lease()
+                self._lost_lease(current)
 
     def status(self) -> HeartStatus:
         now, s = self.clock(), self.situation

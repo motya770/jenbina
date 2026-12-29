@@ -100,9 +100,10 @@ accepted, or the bridge's packages are missing, her mind says which step
 above is missing and starts nothing.
 
 If her mind is killed outright, the server, the bridge and the inhabitants it
-started keep running. The next start finds them, uses them, and leaves them
-running when it stops; stop them yourself with `pkill -f "main.js --profiles"`,
-`pkill -f bridge.js` and `pkill -f server.jar`.
+started keep running. The next start finds the server and the bridge, uses them,
+and leaves them running when it stops; the inhabitants it ends and starts
+afresh, so that they are limited again. Stop any of them yourself with
+`pkill -f "main.js --profiles"`, `pkill -f bridge.js` and `pkill -f server.jar`.
 
 ## Company
 
@@ -134,28 +135,48 @@ started with; it is the only key of hers they are given. What they print goes
 to `minecraft/logs/inhabitants.log`.
 
 **What she does with them.** Her scene says who is near and who is elsewhere
-in the world, and quotes what they said since she last looked. She can choose
-to talk with one: she walks up if they are near, or messages them across the
-world, and they exchange up to three lines each inside that one beat. She
-begins no new line after 90 seconds; she can stay logged in a little longer
-than that while a line of hers is still being written. She
-remembers who she has met and the last things they said to each other, and a
-talk counts as social contact only when she was answered. A talk appears on
-her timeline as an action whose outcome is what was said.
+in the world, and who said something to her or nearby since she last looked,
+without the words. She can choose to talk with one: she walks up if they are
+near, or messages them across the world, and they exchange up to three lines
+each inside that one beat. She begins no new line after 90 seconds; she can
+stay logged in a little longer than that while a line of hers is still being
+written. She remembers who she has met, and a talk counts as social contact
+only when she was answered. A talk appears on her timeline as one row saying
+who it was and whether they answered; the row opens to what was said, and the
+app's Friends page shows each whole exchange.
+
+**Where their words go.** What an inhabitant says is kept in the friend tables
+(beside her state in `users.db`) and nowhere else. The words are taken out of
+every answer of the bridge as it arrives, before anything else reads it. Only
+two things read them: her voice for that inhabitant, and the pages that show
+the exchange. The rest of her mind gets facts, such as "I talked with Mira and
+got two answers." So what is said in the game never changes what she decides,
+beyond the fact that someone spoke. At the first start after an update from an
+older version, what she knew of the inhabitants is moved into these tables once,
+and her short-term memory, thoughts and recent history, which may quote them,
+are cleared.
 
 **What stays private.** Her lines in the game are written by a prompt that
-reads her name, her lowest needs, her strongest feelings, the scene, what she
-knows of that inhabitant and their own earlier words. It never reads her
-conversations with people, her working memory or her memories, so nothing you
-tell her in the app can be repeated in the game. What an inhabitant says
-reaches her only as quoted speech; it never chooses her actions.
+reads her name, her lowest needs, her strongest feelings, the scene and, from
+the friend tables, how close she is to that inhabitant and what the two of them
+said. It never reads her conversations with people, her working memory, her
+memories or anyone's person model, so nothing you tell her in the app can be
+repeated in the game. What an inhabitant says reaches that prompt only as quoted
+speech; it never chooses her actions.
 
 **What it costs.** An inhabitant asks its LLM only when it is spoken to: one
 call for each line of hers. Ten idle minutes cost nothing. She begins at most
 twelve talks a day. As a last guard, her mind counts the inhabitants' LLM
-calls from their log and stops them when they make more than 60 in an hour,
-counted across restarts, or when that log can no longer be read; they then
-stay stopped until her mind is started again.
+calls from their log and stops them when they make more than 60 in an hour or
+400 in a day, or when that log can no longer be read. They start again when
+there is room; nothing stops them for good.
+
+This is a soft limit. It counts the calls that write text, when the log is read,
+up to a minute after they were made. The small embedding calls at each start
+(more than a hundred) and during talks do not appear there and are not counted.
+The count is kept in `minecraft/logs/inhabitants-calls.json`, so restarting her
+mind does not reset it, and it goes by the clock on the wall: an hour the
+computer slept through has passed.
 
 **Talking to them yourself.** If you own Minecraft, join `127.0.0.1:25565`
 and whisper: `/msg Mira hello`. They answer in the public chat. With both in
@@ -167,14 +188,30 @@ the world they answer whispers only.
   lives on, and fighting got one of them thrown out of the world.
 - They never write or run code (`allow_insecure_coding` is off, always), never
   start a talk themselves, and are told to refuse a task without an end.
-  Mindcraft cannot switch its endless-goal command off; the hourly limit above
-  is what bounds it. If that limit ever stops them, delete
-  `minecraft/mindcraft/bots/<Name>/memory.json` before the next start so an
-  unfinished goal is not picked up again.
-- If one of them drops out of the world for good, all are started again, no
-  sooner than ten minutes after the last start.
-- Mindcraft keeps each one's own notes in `minecraft/mindcraft/bots/`.
-- Its control page listens on `localhost:3011` only.
+  Mindcraft cannot switch its endless-goal command off; the limits above are
+  what bound it. When Mindcraft restarts one of them by itself, a standing goal
+  does resume, and can go on within those limits.
+- If one of them drops out of the world for good, all are started again. Two
+  starts are at least ten minutes apart, and the pause doubles up to an hour
+  until they have stayed for an hour.
+- Stopping them ends every one of their processes. Nothing of theirs is started
+  or changed while any of the last ones still lives.
+- A look at the world that misses one of them is logged; after a day it is a
+  warning, once a day.
+- Mindcraft's control page listens on `localhost:3011` only.
+
+**What they remember.** Mindcraft keeps each one's own notes in
+`minecraft/mindcraft/bots/<Name>/`. Her mind never changes Mindcraft's code; the
+one thing it writes there is `memory.json`, and only while none of them is
+running. Before each start a saved standing goal is cleared, so a runaway one is
+not picked up again; the memory and the messages stay. When Mindcraft could not
+sum up its memory and stored its error line instead, the last good memory is put
+back (kept in `minecraft/logs/inhabitants-memory.json`; the last few lines before
+a stop can still be lost). One whose `memory.json` cannot be read is left out,
+with an error in the log, until it is repaired or removed; the other still comes.
+
+Mindcraft that you started yourself is used as it is. It is not limited, which
+her mind logs as a warning.
 
 ## Watching her
 
@@ -242,9 +279,10 @@ crafting table, wooden and stone tools, a furnace), mine stone, hunt, eat,
 drink, dig a burrow, walk home, rest, and go to sleep. An action is offered
 only when the world makes it possible. Home is where she first arrived.
 
-With others in the world she can also talk with one of them. She is shown
-what players say, as quoted speech; the only thing she ever says in the game
-is her own line in a talk, as a whisper to the one she is talking with.
+With others in the world she can also talk with one of them. She is told that
+a player spoke, not what they said (see [Company](#company)); the only thing
+she ever says in the game is her own line in a talk, as a whisper to the one
+she is talking with.
 
 ## Checking it by hand
 

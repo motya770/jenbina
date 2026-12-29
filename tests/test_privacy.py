@@ -25,6 +25,8 @@ from core.interaction.chat_handler import (
     handle_chat_interaction,
 )
 from core.memory.conversation_memory import ChromaMemoryManager
+from core.friends.contact import Contact
+from core.friends.store import FriendStore
 from core.heartbeat.host import ChatTurn
 from core.heartbeat.store import BeingStore
 from core.memory.autobiography import Autobiography, consolidation_prompt, look_back
@@ -397,6 +399,36 @@ class TestHerMemoryHoldsOnlyHerOwnLife(unittest.TestCase):
                 raise AssertionError(f"the voice read her memory ({name})")
 
         self.person.autobiography = Untouchable()
-        text = voice_prompt(self.person, ["You are at Home."], "Mira", [], [])
+        text = voice_prompt(self.person, ["You are at Home."], "Mira", None, [])
         self.assertNotIn("Moments I remember", text)
         self.assertNotIn("shift at the cafe", text)
+
+
+class TestAFriendsWordsReachNoAccount(unittest.TestCase):
+    """What a friend says is shown on the Friends page and the timeline, and is
+    in nothing that goes to a model about an account."""
+
+    NOW = datetime(2026, 12, 29, 12, 0)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = BeingStore(os.path.join(temporary.name, "being.db"))
+        self.store.acquire_lease("host:1:aa", self.NOW, timedelta(seconds=120))
+        mine = FriendStore(self.store).as_owner("host:1:aa")
+        mine.overheard([("Mira", "FRIEND-OVERHEARD", False)], self.NOW)
+        mine.record_talk(Contact("minecraft:Mira", "Mira", "talk", True, True, 1),
+                         [("her", "HER-LINE-TO-MIRA"), ("friend", "FRIEND-SAID")], "Home", self.NOW)
+        self.person = two_people()
+        self.memory = Autobiography(LifeEventLog(self.store), self.store, clock=lambda: self.NOW)
+        self.person.autobiography = self.memory
+
+    def test_a_chat_about_a_friend_is_told_only_the_fact(self):
+        llm = CapturingLLM()
+        chat(self.person, llm, "Bob", "what did Mira say to you?")
+        sent = "\n".join(llm.prompts)
+        self.assertIn("I talked with Mira and got one answer.", sent)    # she remembers it
+        state = str(self.person.get_current_state(partner="Bob"))
+        remembered = str(self.memory.episodes()) + str(self.store.get_events())
+        for word in ("FRIEND-SAID", "FRIEND-OVERHEARD", "HER-LINE-TO-MIRA"):
+            self.assertNotIn(word, sent + state + remembered)

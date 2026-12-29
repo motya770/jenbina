@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from core.friends.names import plain_name
+
 from ..environment_simulator import TimeData, WeatherData
 from ..location_system import Location
 from ..world_state import WorldState
@@ -30,7 +32,6 @@ MAX_PLAYERS = 5
 MAX_SPEECH = 200
 # Shown in place of a line that reads like an attempt to give her orders.
 UNREADABLE = "(something she could not make sense of)"
-PLAIN_NAME = re.compile(r"[A-Za-z0-9_]{3,16}")
 
 # Best first; the same order the bridge uses when she eats.
 FOODS = (
@@ -157,15 +158,6 @@ def best_food(inventory: dict) -> str | None:
     return next((food for food in FOODS if _whole(inventory.get(food), 0) > 0), None)
 
 
-def plain_name(name) -> str | None:
-    """The name if it is a plain Minecraft name, else ``None``.
-
-    Only a plain name is ever shown to her or put in a prompt, so a name can
-    never carry other text.
-    """
-    return name if isinstance(name, str) and PLAIN_NAME.fullmatch(name) else None
-
-
 def safe_speech(text) -> str:
     """What someone said, made safe to quote: one short line without double
     quotes. A line that reads like instructions is not repeated at all."""
@@ -181,14 +173,14 @@ def safe_speech(text) -> str:
 
 
 def speech_line(entry) -> str | None:
-    """One heard line as quoted speech, or ``None`` when it cannot be shown."""
+    """That someone spoke, as a fact, or ``None`` when it cannot be told. What
+    they said is not part of her scene: it is kept for her voice alone."""
     if not isinstance(entry, dict):
         return None
     name = plain_name(entry.get("from"))
-    text = safe_speech(entry.get("text"))
-    if not name or not text:
+    if not name:
         return None
-    return f'{name} said to you: "{text}"' if entry.get("whisper") else f'{name} said: "{text}"'
+    return f"{name} said something to you." if entry.get("whisper") else f"{name} said something nearby."
 
 
 def players(observation: dict) -> tuple[list[tuple[str, int]], list[str]]:
@@ -248,8 +240,8 @@ def describe(observation: dict, place: str, home, heard=()) -> list[str]:
         lines.append(f"{name} is {distance} blocks away.")
     for name in elsewhere:
         lines.append(f"{name} is somewhere else in this world.")
-    # What was said is data: it is quoted here and never selects an action.
-    lines.extend(line for line in map(speech_line, heard or ()) if line)
+    # That someone spoke, once each however much they said: never their words.
+    lines.extend(dict.fromkeys(line for line in map(speech_line, heard or ()) if line))
     return lines
 
 

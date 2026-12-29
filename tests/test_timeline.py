@@ -13,16 +13,20 @@ from unittest.mock import MagicMock, patch
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.auth.user_db import UserDatabase
+from core.friends.contact import Contact
+from core.heartbeat.store import BeingStore
 from core.timeline import (
     GAP,
     KINDS,
     SLEEP,
     WAKE,
     EventLog,
+    LifeEventLog,
     TimelineEvent,
     format_duration,
     lessons_text,
     make_action,
+    make_contact,
     make_goal,
     make_gap,
     make_mood,
@@ -186,6 +190,21 @@ class TestEventLog(unittest.TestCase):
         self.assertEqual(ev.title, "Walked from a to b")
 
 
+class TestLifeLogOfAnOwner(unittest.TestCase):
+    def test_it_writes_only_while_she_is_theirs_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = BeingStore(os.path.join(tmp, "users.db"))
+            store.acquire_lease("a:1:x", T, timedelta(seconds=120))
+            log = LifeEventLog(store, owner="a:1:x")
+            self.assertIsNotNone(log.record(make_sleep("night")).id)
+            store.release_lease("a:1:x")
+            store.acquire_lease("b:2:y", T, timedelta(seconds=120))
+            with patch("builtins.print"):
+                self.assertIsNone(log.record(make_gap(timedelta(hours=1))).id)
+            self.assertEqual([e["kind"] for e in store.get_events()], ["sleep"])
+            self.assertEqual([e.kind for e in log.recent()], ["sleep"])       # reading is anyone's
+
+
 class TestRecording(unittest.TestCase):
     def setUp(self):
         self.log = EventLog()
@@ -253,6 +272,18 @@ class TestBuildTimeline(unittest.TestCase):
         events = [make_sleep("night"), make_wake(timedelta(hours=8), "morning"), make_gap(timedelta(hours=3))]
         items = build_timeline([], events, filter_name="Her day")
         self.assertEqual([item.kind for item in items if item.kind != "marker"], ["sleep", "wake", "gap"])
+
+    def test_a_contact_is_part_of_her_day_and_marks_its_time_and_place(self):
+        talk = make_contact(Contact("minecraft:Mira", "Mira", "talk", delivered=True, answered=True,
+                                    answers=1), "Home")
+        talk.created_at = datetime(2026, 10, 27, 20, 0)
+        msgs = [Msg(datetime(2026, 10, 27, 22, 0), "Matt", "a", "text")]
+        day = build_timeline(msgs, [talk], filter_name="Her day")
+        self.assertEqual([i.kind for i in day], ["marker", "contact"])
+        items = build_timeline(msgs, [talk])
+        self.assertEqual([i.kind for i in items], ["marker", "contact", "marker", "user"])
+        self.assertEqual(items[0].text, "20:00 · Home")
+        self.assertEqual(items[2].text, "22:00 · Home")
 
     def test_merges_by_time_and_detects_speakers(self):
         msgs = [Msg(T, "person", "hi", "greeting"), Msg(T + timedelta(minutes=3), "Matt", "hello", "text")]
@@ -349,6 +380,17 @@ class TestRenderTimeline(unittest.TestCase):
             short_html = st.markdown.call_args_list[-1].args[0]
         self.assertIn("<summary>more</summary>", long_html)
         self.assertNotIn("<details", short_html)
+
+    def test_a_contact_row_shows_its_title_only_without_words(self):
+        talk = make_contact(Contact("minecraft:Mira", "Mira", "talk", delivered=True, answered=True,
+                                    answers=1, message_ids=(1, 2)), "Home")
+        with patch("core.ui.timeline.st") as st:
+            render_timeline(build_timeline([], [talk]))
+        row = st.markdown.call_args_list[-1].args[0]
+        self.assertIn("px-event-contact", row)
+        self.assertIn(">FRIEND</span>", row)
+        self.assertIn("Jenbina talked with Mira and got one answer.", row)
+        self.assertNotIn("<details", row)
 
     def test_unknown_kind_renders_title(self):
         ev = TimelineEvent(kind="mystery", title="Something happened")
