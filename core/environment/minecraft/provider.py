@@ -27,8 +27,8 @@ from .bridge_client import DEFAULT_BRIDGE_URL, MinecraftBridge, WorldUnavailable
 from .conversation import ME, inhabitant_key
 from .launcher import WorldLauncher, is_local, repo_root
 from .scene import (
-    SLEEP, TALK, Scene, WorldAction, build_scene, place_label, plain_name, resolve_action, safe_speech,
-    time_of_day,
+    SLEEP, TALK, Scene, WorldAction, build_scene, place_label, plain_name, players, resolve_action,
+    safe_speech, time_of_day,
 )
 
 MEMORY_KEY = "minecraft"
@@ -229,6 +229,9 @@ class MinecraftWorld:
                 observation = self.bridge.start_session()
             finally:
                 self._leave()
+            if self.launcher is not None:
+                near, elsewhere = players(observation)
+                self.launcher.note_company([name for name, _ in near] + elsewhere)
         now = self.clock()
         own = self._memory(memory)
         position = observation.get("position") or {}

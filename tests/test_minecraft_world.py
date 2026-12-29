@@ -1024,6 +1024,28 @@ class TestWorldWithALauncher(ProviderCase):
             self.world.observe(self.person, self.memory, self.config)
         self.assertEqual(self.bridge.calls, [])
 
+    def test_looking_tells_the_launcher_who_is_there(self):
+        self.bridge.observation = observation(
+            nearby={"players": [{"name": "Mira", "distance": 3}]}, elsewhere=["Tobin", "not a name!"])
+        self.world.observe(self.person, self.memory, self.config)
+        self.launcher.note_company.assert_called_once_with(["Mira", "Tobin"])
+
+    def test_looking_at_an_empty_world_says_nobody_is_there(self):
+        self.world.observe(self.person, self.memory, self.config)
+        self.launcher.note_company.assert_called_once_with([])
+
+    def test_a_look_that_failed_says_nothing_of_who_is_there(self):
+        self.bridge.fail_start = True
+        with self.assertRaises(WorldUnavailable):
+            self.world.observe(self.person, self.memory, self.config)
+        self.launcher.note_company.assert_not_called()
+
+    def test_looking_works_without_a_launcher(self):
+        world = MinecraftWorld(self.bridge, clock=lambda: self.now)
+        self.bridge.observation = observation(elsewhere=["Mira"])
+        scene = world.observe(self.person, self.memory, self.config)
+        self.assertIn("Mira", " ".join(scene.descriptions))
+
     def test_without_a_launcher_start_and_stop_do_nothing(self):
         world = MinecraftWorld(self.bridge)
         world.start()

@@ -34,7 +34,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable, Collection, Mapping
 from urllib.parse import urlsplit
 
 from .bridge_client import MinecraftBridge, WorldUnavailable
@@ -66,6 +66,9 @@ INHABITANTS_RUN_FILE = "inhabitants-run.json"
 # Their calls of the last day, and the last good memory of each of them.
 INHABITANTS_CALLS_FILE = "inhabitants-calls.json"
 INHABITANTS_MEMORY_FILE = "inhabitants-memory.json"
+# Since when each of them has been missing, and when that was last warned of.
+INHABITANTS_MISSING_FILE = "inhabitants-missing.json"
+MISSING_WARNING_SECONDS = 86400.0
 # Started again no sooner than this after the last start, so a crash on
 # start-up cannot become a loop. It doubles with each start, up to the longest,
 # until they have stayed for STAYED_SECONDS.
@@ -739,6 +742,68 @@ class WorldLauncher:
                     self._start_inhabitants()
             except Exception:
                 logger.exception("Could not look after the inhabitants of her Minecraft world.")
+
+    # -- who is missing -----------------------------------------------------
+
+    def note_company(self, present: Collection[str]) -> None:
+        """Note who of the inhabitants is not in her world. Never raises.
+
+        ``present`` holds the names she saw when she looked. Who is missing is
+        logged, and after a day warned of, once a day.
+        """
+        try:
+            self._note_company(present)
+        except Exception:
+            logger.exception("Could not note who is missing from her world.")
+
+    def _expected_company(self) -> list[str]:
+        """Who should be there: nobody until they were started at least once."""
+        if (self.env.get("JENBINA_MINECRAFT_INHABITANTS", "1") == "0" or not is_local(self.server_host)
+                or not self.inhabitants_set_up() or "started" not in self._read_run()):
+            return []
+        names = []
+        for profile in sorted(self.profiles_dir.glob("*.json")):
+            try:
+                names.append(profile_name(profile))
+            except (OSError, ValueError):
+                continue        # reported when they are started
+        return names
+
+    def _note_company(self, present: Collection[str]) -> None:
+        expected = self._expected_company()
+        if not expected:
+            return
+        path = self.log_dir / INHABITANTS_MISSING_FILE
+        try:
+            kept = json.loads(path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            kept = {}
+        if not isinstance(kept, dict):
+            kept = {}
+        now = self._wall()
+
+        def moment(value) -> float | None:
+            if type(value) not in (int, float) or not math.isfinite(value):
+                return None
+            return min(value, now)      # a clock set back must not put the warning off
+
+        missing = {}
+        for name in expected:
+            if name in present:
+                continue
+            entry = kept.get(name) if isinstance(kept.get(name), dict) else {}
+            since, warned = moment(entry.get("since")), moment(entry.get("warned"))
+            since = now if since is None else since
+            if now - since >= MISSING_WARNING_SECONDS and (
+                    warned is None or now - warned >= MISSING_WARNING_SECONDS):
+                logger.warning("%s has been missing from her world for more than a day; "
+                               "see minecraft/logs/%s.", name, INHABITANTS_LOG)
+                warned = now
+            else:
+                logger.info("%s is missing from her world.", name)
+            missing[name] = {"since": since, "warned": warned}
+        if missing != kept:
+            _write_whole(path, json.dumps(missing).encode())
 
     # -- stopping -----------------------------------------------------------
 

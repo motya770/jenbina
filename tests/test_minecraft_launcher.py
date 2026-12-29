@@ -637,6 +637,71 @@ class TestInhabitants(InhabitantsCase):
         self.assertEqual(self.inhabitants(), [])
 
 
+class TestMissingCompany(InhabitantsCase):
+    def test_someone_missing_is_logged_then_a_warning_once_a_day(self):
+        launcher = self.ready()
+        with self.assertLogs("jenbina.minecraft", level="INFO") as logs:
+            launcher.note_company(["Tobin"])
+        self.assertTrue(any("Mira" in line and "INFO" in line for line in logs.output))
+        self.assertFalse(any("Tobin" in line for line in logs.output))
+        self.asleep += 86400 + 1
+        launcher = self.launcher(dict(self.ENV))            # her mind was started again meanwhile
+        with self.assertLogs("jenbina.minecraft", level="WARNING") as logs:
+            launcher.note_company(["Tobin"])
+            launcher.note_company(["Tobin"])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Mira", logs.output[0])
+        self.asleep += 86400 - 10
+        with self.assertNoLogs("jenbina.minecraft", level="WARNING"):
+            launcher.note_company(["Tobin"])
+        self.asleep += 20
+        with self.assertLogs("jenbina.minecraft", level="WARNING"):
+            launcher.note_company(["Tobin"])
+
+    def test_someone_who_is_back_is_no_longer_missing(self):
+        launcher = self.ready()
+        launcher.note_company(["Tobin"])
+        self.asleep += 86400 - 10
+        launcher.note_company(["Tobin", "Mira"])       # seen once: the 24 hours start anew
+        self.asleep += 100
+        with self.assertNoLogs("jenbina.minecraft", level="WARNING"):
+            launcher.note_company(["Tobin"])
+        self.asleep += 86400 + 1
+        with self.assertLogs("jenbina.minecraft", level="WARNING"):
+            launcher.note_company(["Tobin"])
+
+    def test_nobody_is_missed_who_is_not_expected(self):
+        with self.assertNoLogs("jenbina.minecraft", level="INFO"):
+            self.launcher(dict(self.ENV)).note_company([])          # never started
+        self.ready().stop()
+        with self.assertNoLogs("jenbina.minecraft", level="INFO"):
+            self.launcher({**self.ENV, "JENBINA_MINECRAFT_INHABITANTS": "0"}).note_company([])
+            (self.mindcraft / ".jenbina-ready").unlink()
+            self.launcher(dict(self.ENV)).note_company([])          # not set up
+        self.assertFalse(self.log.with_name("inhabitants-missing.json").exists())
+
+    def test_a_clock_set_back_does_not_put_the_warning_off(self):
+        launcher = self.ready()
+        launcher.note_company(["Tobin"])
+        self.asleep -= 7 * 86400
+        launcher.note_company(["Tobin"])
+        self.asleep += 86400 + 1
+        with self.assertLogs("jenbina.minecraft", level="WARNING"):
+            launcher.note_company(["Tobin"])
+
+    def test_noting_who_is_there_never_raises(self):
+        launcher = self.ready()
+        kept = self.log.with_name("inhabitants-missing.json")
+        for text in ("{", "[]", '{"Mira": 7}', '{"Mira": {"since": "then"}}'):
+            kept.write_text(text)
+            with self.assertLogs("jenbina.minecraft", level="INFO"):
+                launcher.note_company(["Tobin"])
+            self.assertIn("Mira", json.loads(kept.read_text()))
+        with patch("os.replace", side_effect=OSError):
+            with self.assertLogs("jenbina.minecraft", level="ERROR"):
+                launcher.note_company([])
+
+
 class TestStopsAllOfThem(InhabitantsCase):
     def recorded(self):
         return json.loads(self.run_file.read_text())
