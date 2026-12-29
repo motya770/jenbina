@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterator
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from core.friends.move import move_once
 from core.friends.store import FriendStore
 from core.cognition.meta_cognition import MetaCognitiveSystem
 from core.heartbeat.adoption import adopt_existing
@@ -326,6 +327,9 @@ class JenbinaHost:
                 self._holder = lease.holder
                 return False
             try:
+                # Before she is loaded or anything is answered: what was saved
+                # before the friend tables existed is moved into them, once.
+                move_once(self.store, owner, now)
                 saved = self.store.load_state()
                 if saved is None:
                     person, situation, _ = adopt_existing(
