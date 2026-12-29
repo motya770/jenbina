@@ -100,7 +100,7 @@ class TestCallMeter(unittest.TestCase):
     def test_a_count_that_is_not_a_count_is_damaged_too(self):
         for text in ("[]", '{"file": [1, 2], "offset": 0}', '{"file": [1], "offset": 0, "calls": []}',
                      '{"file": [1, 2], "offset": "0", "calls": []}',
-                     '{"file": [1, 2], "offset": 0, "calls": [NaN]}'):
+                     '{"file": [1, 2], "offset": 0, "calls": [NaN]}', '{"offset": 0, "calls": []}'):
             self.state.write_text(text)
             meter = self.new_meter()
             meter.begin()
@@ -184,6 +184,40 @@ class TestCallMeter(unittest.TestCase):
         self.log.unlink()
         self.log.mkdir()
         self.assertUnaccountable()
+
+    def lose_and_put_back(self):
+        """The log goes and a new one has its inode, as Linux often gives it."""
+        away = self.root / "away.log"
+        os.replace(self.log, away)
+        self.assertUnaccountable()
+        away.write_bytes(b"")
+        os.replace(away, self.log)
+
+    def test_a_lost_log_is_not_taken_for_a_new_one_with_its_inode(self):
+        for label, next_meter in (("the same meter", lambda: self.meter), ("after a restart", self.new_meter)):
+            with self.subTest(label):
+                self.setUp()
+                self.meter.begin()
+                self.say(b"Mode item_collecting finished executing\n")
+                self.meter.read()
+                self.lose_and_put_back()
+                meter = next_meter()
+                meter.begin()
+                self.assertFalse(meter.room())
+                self.assertEqual(json.loads(self.state.read_text())["calls"], [self.now] * 60)
+                self.now += 3601
+                self.assertTrue(meter.room())
+
+    def test_a_lost_log_does_not_free_what_the_day_already_holds(self):
+        self.meter.begin()
+        for _ in range(8):
+            self.say(CALL * 51)
+            self.meter.read()
+            self.now += 3601
+        self.lose_and_put_back()
+        again = self.new_meter()
+        again.begin()
+        self.assertEqual(again.over(), "day")
 
     def test_a_count_that_cannot_be_saved_cannot_be_accounted_for(self):
         self.meter.begin()

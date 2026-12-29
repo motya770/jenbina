@@ -40,7 +40,8 @@ class CallMeter:
         self.call_mark = call_mark
         self._wall = wall
         self._begun = False
-        self._file: list[int] | None = None     # device and inode of the log being read
+        # Device and inode of the log being read; None once it was lost.
+        self._file: list[int] | None = None
         self._offset = 0
         self._calls: list[float] = []
 
@@ -57,7 +58,8 @@ class CallMeter:
         if not isinstance(state, dict):
             return "damaged"
         noted, offset, calls = state.get("file"), state.get("offset"), state.get("calls")
-        if not (isinstance(noted, list) and len(noted) == 2 and all(map(_whole_number, noted))
+        lost = "file" in state and noted is None
+        if not ((lost or isinstance(noted, list) and len(noted) == 2 and all(map(_whole_number, noted)))
                 and _whole_number(offset) and isinstance(calls, list)
                 and all(type(at) in (int, float) and math.isfinite(at) for at in calls)):
             return "damaged"
@@ -111,6 +113,13 @@ class CallMeter:
         self._file, self._offset = here, stat.st_size
         self._save()
 
+    def _lose(self) -> None:
+        """Forget the log noted, also in the saved count. Its inode is free once
+        nobody writes into it, and the next log may well be given it: that one
+        must not pass for this one."""
+        self._file = None
+        self._save()
+
     def read(self) -> list[bytes] | None:
         """The new whole lines of the log, their calls counted and saved.
 
@@ -122,11 +131,13 @@ class CallMeter:
             with open(self.log, "rb") as handle:
                 stat = os.fstat(handle.fileno())
                 if [stat.st_dev, stat.st_ino] != self._file:
-                    return None
+                    return self._lose()
                 if stat.st_size < self._offset:
                     self._offset = 0        # the log was emptied: read it from its start
                 handle.seek(self._offset)
                 data = handle.read()
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return self._lose()
         except OSError:
             return None
         data = data[:data.rfind(b"\n") + 1]
