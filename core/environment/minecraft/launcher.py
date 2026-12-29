@@ -11,6 +11,9 @@ answers, watched while it runs, and stopped first. Without it she lives alone
 and nothing else changes. They are stopped as a whole: Mindcraft's main process
 starts one process per character, and all of them belong to one process group.
 
+Nothing stops them for good. A limit on what they spend (``call_meter``), a
+crash or a damaged memory file (``inhabitant_files``) only delays the next start.
+
 Nothing is downloaded and the Minecraft EULA is never accepted here: setting
 the world up stays a step its owner takes with ``minecraft/setup_server.sh``
 and ``minecraft/setup_inhabitants.sh``.
@@ -22,6 +25,7 @@ import atexit
 import fcntl
 import json
 import logging
+import math
 import os
 import shutil
 import signal
@@ -34,7 +38,8 @@ from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
 from .bridge_client import MinecraftBridge, WorldUnavailable
-from .inhabitant_files import _write_whole
+from .call_meter import CALLS_PER_DAY, CALLS_PER_HOUR, CallMeter
+from .inhabitant_files import GoodMemories, UnreadableMemory, _write_whole, prepare, profile_name, read_memory
 
 logger = logging.getLogger("jenbina.minecraft")
 
@@ -54,20 +59,24 @@ BRIDGE_HINT = "Run `npm install` in minecraft/bridge once (see minecraft/README.
 DEFAULT_MINDSERVER_PORT = 3011
 INHABITANTS_HINT = "Run ./minecraft/setup_inhabitants.sh once (see minecraft/README.md)."
 INHABITANTS_LOG = "inhabitants.log"
-# Which process group they are: ``{"pgid": number or null}``.
+# Which process group they are, when they were last started and how long after
+# that they may be started again: ``{"pgid", "started", "pause"}``. A pause of 0
+# means they have stayed since, and the doubling starts over.
 INHABITANTS_RUN_FILE = "inhabitants-run.json"
+# Their calls of the last day, and the last good memory of each of them.
+INHABITANTS_CALLS_FILE = "inhabitants-calls.json"
+INHABITANTS_MEMORY_FILE = "inhabitants-memory.json"
 # Started again no sooner than this after the last start, so a crash on
-# start-up cannot become a loop.
+# start-up cannot become a loop. It doubles with each start, up to the longest,
+# until they have stayed for STAYED_SECONDS.
 INHABITANTS_RETRY_SECONDS = 600.0
+INHABITANTS_LONGEST_RETRY_SECONDS = 3600
+INHABITANTS_STAYED_SECONDS = 3600.0
 INHABITANTS_STOP_SECONDS = 10.0
 # How long after SIGKILL, and how often it is looked whether they are gone.
 INHABITANTS_KILL_SECONDS = 5.0
 GONE_POLL_SECONDS = 0.1
 STOPPED_MESSAGE = "Her Minecraft world was stopped."
-# Their bill is bounded here, whatever they decide to do: more LLM calls than
-# this in an hour and they are stopped until her mind is started again. A day
-# of talks with her is far below it.
-INHABITANT_CALLS_PER_HOUR = 60
 WATCH_SECONDS = 60.0
 # What Mindcraft prints for each request to its LLM, and when it gives up on
 # an agent that keeps leaving the world. Both belong to the pinned commit.
@@ -78,10 +87,11 @@ DROPPED_MARK = b"Agent process exited too quickly"
 # Written by setup_inhabitants.sh as its last step.
 READY_MARK = ".jenbina-ready"
 # Mindcraft's own defaults, then what an inhabitant of her world must never do:
-# start talks by itself, attack her, or write code. (`!goal` cannot be blocked.)
+# start talks by itself, attack her, write code, forget what it remembers or
+# restart itself. (`!goal` cannot be blocked.)
 BLOCKED_ACTIONS = (
     "!checkBlueprint", "!checkBlueprintLevel", "!getBlueprint", "!getBlueprintLevel",
-    "!startConversation", "!attackPlayer", "!newAction",
+    "!startConversation", "!attackPlayer", "!newAction", "!clearChat", "!restart",
 )
 # All that is handed to Mindcraft from her environment: it is someone else's
 # code, and needs her OpenAI key and nothing else of hers.
@@ -158,6 +168,7 @@ class WorldLauncher:
         clock: Callable[[], float] = time.monotonic,
         watch_seconds: float | None = WATCH_SECONDS,
         killpg: Callable[[int, int], None] | None = None,
+        wall: Callable[[], float] = time.time,
     ):
         self.root = Path(root)
         self.bridge = bridge
@@ -167,6 +178,9 @@ class WorldLauncher:
         self._which = which
         self._sleep = sleep
         self._clock = clock
+        # Limits and pauses go by the wall clock: a machine that slept through
+        # an hour has had that hour.
+        self._wall = wall
         # ``None``: ``os.killpg``, looked up when it is needed.
         self._killpg = killpg
         # Held for every start, check and stop of the inhabitants from beginning
@@ -182,12 +196,12 @@ class WorldLauncher:
         self._inhabitants: subprocess.Popen | None = None
         # Their process group, remembered until nobody of it is left.
         self._group: int | None = None
-        self._inhabitants_started: float | None = None
-        self._inhabitants_stopped_for_good = False
-        # Where in their log the counting has got to; ``None`` until they are
-        # first started, so nothing printed before that is counted.
-        self._log_offset: int | None = None
-        self._llm_calls: list[float] = []
+        # When this process started them, by ``clock``; ``None`` once it is
+        # noted that they stayed. Who was started, and who was left out because
+        # their memory could not be read.
+        self._started_at: float | None = None
+        self._names: list[str] = []
+        self._unreadable: list[str] = []
         self._said: set[str] = set()
         # How often the inhabitants are checked between beats; ``None`` leaves
         # the checking to ``ensure_ready``.
@@ -207,6 +221,10 @@ class WorldLauncher:
         # The Node that setup_inhabitants.sh installs when the machine's own does not suit.
         self.private_node = self.root / "minecraft" / "mindcraft-node" / "node_modules" / "node" / "bin" / "node"
         self.mindserver_port = DEFAULT_MINDSERVER_PORT
+        self.bots_dir = self.mindcraft_dir / "bots"
+        self._meter = CallMeter(self.log_dir / INHABITANTS_LOG, self.log_dir / INHABITANTS_CALLS_FILE,
+                                LLM_CALL_MARK, wall=wall)
+        self._good = GoodMemories(self.log_dir / INHABITANTS_MEMORY_FILE, wall=wall)
 
     # -- what is running ----------------------------------------------------
 
@@ -387,7 +405,7 @@ class WorldLauncher:
         """With ``_company_lock`` held."""
         if self._closed or self.env.get("JENBINA_MINECRAFT_INHABITANTS", "1") == "0":
             return False
-        if self._inhabitants_stopped_for_good or not is_local(self.server_host):
+        if not is_local(self.server_host):
             return False
         if self._group is not None:
             if self._inhabitants is not None and self._inhabitants.poll() is None:
@@ -409,6 +427,12 @@ class WorldLauncher:
             output.close()      # theirs now: whoever of them lives holds the lock
 
     def _launch_inhabitants(self, output) -> bool:
+        """With nobody of theirs alive and their log held by ``output``."""
+        if self.inhabitants_running():
+            # Somebody else's; used and left running.
+            self._say_once("unlimited", "Mindcraft that was not started here is running; its LLM calls "
+                                        "are not limited.", logging.WARNING)
+            return False
         if not self.env.get("OPENAI_API_KEY"):
             self._say_once("key", "She lives alone in her world: the inhabitants need OPENAI_API_KEY "
                                   "in the environment her mind is started with.")
@@ -417,36 +441,88 @@ class WorldLauncher:
         if node is None:
             self._say_once("node", "She lives alone in her world: Node is not installed.")
             return False
-        if self.inhabitants_running():
-            return False        # somebody else's; used and left running
-        now = self._clock()
-        if self._inhabitants_started is not None and now - self._inhabitants_started < INHABITANTS_RETRY_SECONDS:
+        self._meter.begin()
+        if self._meter.read() is None:
+            self._say_once("count", "The inhabitants are not started: their LLM calls cannot be accounted "
+                                    "for; see minecraft/logs/.", logging.WARNING)
             return False
-        self._inhabitants_started = now
+        if not self._meter.room():
+            self._say_once("room", "The inhabitants wait until there is room under the limit on their "
+                                   "LLM calls.")
+            return False
+        now = self._wall()
+        last = self._last_start()
+        pause = INHABITANTS_RETRY_SECONDS
+        if last is not None:
+            started, waited = last
+            wait = min(max(waited, INHABITANTS_RETRY_SECONDS), INHABITANTS_LONGEST_RETRY_SECONDS)
+            if now - started < wait:
+                return False
+            if waited:
+                pause = min(wait * 2, INHABITANTS_LONGEST_RETRY_SECONDS)
+        chosen = self._prepare_memories()
+        if not chosen:
+            return False
         env = {key: self.env[key] for key in INHABITANT_ENV if self.env.get(key)}
         env["SETTINGS_JSON"] = json.dumps(inhabitant_settings(self.server_port, self.mindserver_port))
-        profiles = sorted(str(path) for path in self.profiles_dir.glob("*.json"))
-        if self._log_offset is None:
-            # Only what is printed from their first start on is counted. Later
-            # starts go on counting where the last one stopped: a restart does
-            # not wipe the hour's bill.
-            self._log_offset = os.fstat(output.fileno()).st_size
-        self._write_run(None)
+        self._write_run(None, now, pause)
         if self._closed:
             return False
-        logger.info("Starting the inhabitants of her world (%s).",
-                    ", ".join(Path(profile).stem for profile in profiles))
+        logger.info("Starting the inhabitants of her world (%s).", ", ".join(self._names))
         process = self._launch(
-            [node, "main.js", "--profiles", *profiles], INHABITANTS_LOG, env,
+            [node, "main.js", "--profiles", *chosen], INHABITANTS_LOG, env,
             cwd=self.mindcraft_dir, output=output)
         # Its own session, so the group bears the main process's number.
         self._inhabitants, self._group = process, process.pid
+        self._started_at = self._clock()
         if self._closed:        # stopped from a signal handler while they were starting
             self._end_inhabitants()
             return False
         self._watch(process)
-        self._write_run(process.pid)
+        self._write_run(process.pid, now, pause)
         return True
+
+    def _prepare_memories(self) -> list[str]:
+        """The profiles of those who can be started, their memories made ready.
+
+        Only while nobody of theirs is alive.
+        """
+        found = []
+        for profile in sorted(self.profiles_dir.glob("*.json")):
+            try:
+                found.append((profile_name(profile), str(profile)))
+            except (OSError, ValueError):
+                self._say_once(f"profile {profile.name}", f"{profile.name} does not give a plain Minecraft "
+                               "name; that one is left out.", logging.ERROR)
+        self._good.renew(self.bots_dir, [name for name, _ in found])
+        chosen, self._names, unreadable = [], [], []
+        for name, profile in found:
+            try:
+                prepare(self.bots_dir, name, self._good.get(name))
+            except UnreadableMemory as error:
+                unreadable.append(name)
+                if name not in self._unreadable:        # said once, until it was fine again
+                    logger.error("%s is left out until their saved memory is repaired or removed: %s.",
+                                 name, error)
+                continue
+            except OSError:
+                logger.exception("%s is left out: their saved memory cannot be written.", name)
+                continue
+            chosen.append(profile)
+            self._names.append(name)
+        self._unreadable = unreadable
+        return chosen
+
+    def _repaired(self) -> list[str]:
+        """Who was left out for a memory that can be read again."""
+        repaired = []
+        for name in self._unreadable:
+            try:
+                read_memory(self.bots_dir / name / "memory.json")
+            except UnreadableMemory:
+                continue
+            repaired.append(name)
+        return repaired
 
     # -- who of them is alive -------------------------------------------------
 
@@ -490,19 +566,53 @@ class WorldLauncher:
             return False
         return True
 
-    def _write_run(self, pgid: int | None) -> None:
-        _write_whole(self.log_dir / INHABITANTS_RUN_FILE, json.dumps({"pgid": pgid}).encode())
+    # -- what is written down about the last start ----------------------------
+
+    def _read_run(self) -> dict:
+        try:
+            data = json.loads((self.log_dir / INHABITANTS_RUN_FILE).read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_run(self, pgid: int | None, started: float, pause: float) -> None:
+        data = {"pgid": pgid, "started": started, "pause": pause}
+        _write_whole(self.log_dir / INHABITANTS_RUN_FILE, json.dumps(data).encode())
+
+    def _last_start(self) -> tuple[float, float] | None:
+        """When they were last started, by anyone, and the pause that followed."""
+        data = self._read_run()
+        started, pause = data.get("started"), data.get("pause")
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in (started, pause)):
+            return None
+        now = self._wall()
+        if started > now:       # the clock was set back: it counts as now
+            started = now
+            self._write_run(data.get("pgid"), started, pause)
+        return started, pause
 
     def _recorded_group(self) -> int | None:
         """The group written down at the last start, if it is one to signal."""
-        try:
-            pgid = json.loads((self.log_dir / INHABITANTS_RUN_FILE).read_bytes())["pgid"]
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            return None
+        pgid = self._read_run().get("pgid")
         # 0 and 1 stand for more than one group, and ours is never theirs.
         if type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp():
             return None
         return pgid
+
+    def _note_stayed(self) -> None:
+        """After an hour of running time the pauses start over."""
+        if self._started_at is None or self._clock() - self._started_at < INHABITANTS_STAYED_SECONDS:
+            return
+        try:
+            last = self._last_start()
+            if last is not None:
+                self._write_run(self._group, last[0], 0)
+        except OSError:
+            logger.exception("Could not note that the inhabitants have stayed.")
+            return              # tried again at the next check
+        self._started_at = None
+
+    # -- ending them ----------------------------------------------------------
 
     def _end_remains(self) -> bool:
         """End what is left of a start whose main process is gone."""
@@ -542,7 +652,8 @@ class WorldLauncher:
                     break
                 self._sleep(GONE_POLL_SECONDS)
             if not alive:
-                self._group = self._inhabitants = None
+                self._group = self._inhabitants = self._started_at = None
+                self._meter.read()      # nothing printed on the way out is missed
                 return True
         logger.error("Some of the inhabitants of her world could not be ended (process group %d); "
                      "nobody is started while they live.", pgid)
@@ -568,23 +679,6 @@ class WorldLauncher:
         self._watcher = threading.Thread(target=watch, name="jenbina-inhabitants-watch", daemon=True)
         self._watcher.start()
 
-    def _new_log_lines(self) -> bytes | None:
-        """What the inhabitants printed since the last check, whole lines only.
-
-        ``None`` when their log cannot be read.
-        """
-        try:
-            with open(self.log_dir / INHABITANTS_LOG, "rb") as handle:
-                if os.fstat(handle.fileno()).st_size < self._log_offset:
-                    self._log_offset = 0        # the log was emptied: read it from its start
-                handle.seek(self._log_offset)
-                data = handle.read()
-        except OSError:
-            return None
-        data = data[:data.rfind(b"\n") + 1]
-        self._log_offset += len(data)
-        return data
-
     def check_inhabitants(self) -> None:
         """Stop the inhabitants when they cost too much or one has dropped out.
 
@@ -599,37 +693,44 @@ class WorldLauncher:
 
     def _check_inhabitants(self) -> bool:
         """With ``_company_lock`` held. ``False`` when some could not be ended."""
-        alive = self._inhabitants is not None and self._inhabitants.poll() is None
-        stop = False
-        if self._log_offset is not None:        # else never started here: nothing to count
-            # Read even when they have just died: what they printed on the
-            # way out still counts toward the hour.
-            printed = self._new_log_lines()
-            now = self._clock()
-            self._llm_calls = [at for at in self._llm_calls if now - at < 3600.0]
-            lines = (printed or b"").splitlines()
-            self._llm_calls.extend([now] * sum(line.startswith(LLM_CALL_MARK) for line in lines))
-            dropped = any(line.startswith(DROPPED_MARK) for line in lines)
-            too_many = len(self._llm_calls) > INHABITANT_CALLS_PER_HOUR
-            # Unwatched, nothing would bound what they spend.
-            unwatched = printed is None and alive
-            newly_stopped = (too_many or unwatched) and not self._inhabitants_stopped_for_good
-            if too_many or unwatched:
-                self._inhabitants_stopped_for_good = True
-            if newly_stopped:
-                logger.error(
-                    "The inhabitants of her world %s and were stopped. "
-                    "They stay stopped until her mind is started again; see minecraft/logs/%s.",
-                    f"made more than {INHABITANT_CALLS_PER_HOUR} LLM calls in an hour" if too_many
-                    else "can no longer be watched (their log cannot be read)", INHABITANTS_LOG)
-            elif alive and dropped:
-                logger.warning("An inhabitant dropped out of her world; they will all be started again.")
-            stop = too_many or unwatched or dropped
         if self._group is None:
             return True
-        if not alive:
+        if self._inhabitants is None or self._inhabitants.poll() is not None:
             return self._end_remains()
-        return self._end_inhabitants() if stop else True
+        self._note_stayed()
+        lines = self._meter.read()
+        over = self._meter.over()
+        if lines is None:
+            # Unwatched, nothing would bound what they spend.
+            logger.error("The inhabitants of her world can no longer be watched (their log cannot be read, "
+                         "or the count cannot be saved) and were stopped. They come back when it can; "
+                         "see minecraft/logs/%s.", INHABITANTS_LOG)
+        elif over:
+            logger.warning("The inhabitants of her world made more than %s and were stopped. "
+                           "They come back when there is room.",
+                           f"{CALLS_PER_HOUR} LLM calls in an hour" if over == "hour"
+                           else f"{CALLS_PER_DAY} LLM calls in a day")
+        elif any(line.startswith(DROPPED_MARK) for line in lines):
+            logger.warning("An inhabitant dropped out of her world; they will all be started again.")
+        elif repaired := self._repaired():
+            logger.info("The saved memory of %s can be read again; the inhabitants will all be started again.",
+                        ", ".join(repaired))
+        else:
+            self._good.renew(self.bots_dir, self._names)
+            return True
+        ended = self._end_inhabitants()
+        if ended and lines is None:
+            self._note_log_again()
+        return ended
+
+    def _note_log_again(self) -> None:
+        """Start counting in the log as it is now, so that the hour of waiting
+        for what was not seen begins when they stopped."""
+        try:
+            with open(self.log_dir / INHABITANTS_LOG, "ab"):
+                self._meter.begin()
+        except OSError:
+            pass        # the next start tries again
 
     def _look_after_inhabitants(self) -> None:
         with self._company_lock:
@@ -668,8 +769,6 @@ class WorldLauncher:
             with self._lock:
                 bridge, server = self._bridge, self._server
                 self._bridge = self._server = None
-                # A stop that was asked for is not a crash: they may start again at once.
-                self._inhabitants_started = None
                 logs, self._logs = self._logs, []
                 self._watch_stop.set()
             if bridge is not None or server is not None or self._group is not None:

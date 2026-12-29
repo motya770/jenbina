@@ -25,9 +25,11 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.environment.minecraft import WorldUnavailable
 from core.environment.minecraft import launcher as launcher_module
+from core.environment.minecraft.call_meter import CALLS_PER_HOUR
+from core.environment.minecraft.inhabitant_files import ERROR_MEMORIES
 from core.environment.minecraft.launcher import (
-    DEFAULT_MINDSERVER_PORT, INHABITANT_CALLS_PER_HOUR, WorldLauncher, inhabitant_settings, is_local,
-    server_port,
+    DEFAULT_MINDSERVER_PORT, INHABITANTS_LONGEST_RETRY_SECONDS, WorldLauncher, inhabitant_settings,
+    is_local, server_port,
 )
 
 FIRST_FAKE_PID = 1_000_000_000      # above anything macOS or Linux assigns
@@ -389,7 +391,32 @@ class InhabitantsCase(LauncherCase):
         self.signals = []                           # all sent, in order, without the probes
         self.alive_at_start = []                    # groups alive at each start of the inhabitants
         self.next_pid = FIRST_FAKE_PID
+        self.asleep = 0.0                           # how long the machine has slept
         self.addCleanup(self.close_outputs)
+
+    def wall(self):
+        return 1_000_000.0 + self.time + self.asleep
+
+    def launcher(self, env=None, **changes):
+        changes.setdefault("wall", self.wall)
+        return super().launcher(env, **changes)
+
+    def counted_calls(self):
+        return json.loads(self.log.with_name("inhabitants-calls.json").read_text())["calls"]
+
+    def memory(self, name):
+        path = self.mindcraft / "bots" / name / "memory.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def save_memory(self, name, **data):
+        self.memory(name).write_text(json.dumps(data))
+
+    def saved_memory(self, name):
+        return json.loads(self.memory(name).read_text())
+
+    def profiles_of(self, process):
+        return [Path(part).name for part in process.command[3:]]
 
     def spawn(self, command, **kwargs):
         process = super().spawn(command, **kwargs)
@@ -466,7 +493,7 @@ class TestInhabitants(InhabitantsCase):
         self.assertEqual((settings["minecraft_version"], settings["base_profile"]), ("1.21.4", "survival"))
         self.assertEqual((settings["only_chat_with"], settings["init_message"]), ([], ""))
         self.assertEqual((settings["max_commands"], settings["mindserver_port"]), (3, 3011))
-        for command in ("!startConversation", "!attackPlayer", "!newAction",
+        for command in ("!startConversation", "!attackPlayer", "!newAction", "!clearChat", "!restart",
                         "!checkBlueprint", "!checkBlueprintLevel", "!getBlueprint", "!getBlueprintLevel"):
             self.assertIn(command, settings["blocked_actions"])
 
@@ -660,8 +687,9 @@ class TestStopsAllOfThem(InhabitantsCase):
             return self.spawn(command, **kwargs)
 
         self.ready(launcher=self.launcher(dict(self.ENV), spawn=spawn))
-        self.assertEqual(written, [{"pgid": None}])
-        self.assertEqual(self.recorded(), {"pgid": self.inhabitants()[0].pid})
+        start = {"started": 1_000_000.0, "pause": 600.0}
+        self.assertEqual(written, [{"pgid": None, **start}])
+        self.assertEqual(self.recorded(), {"pgid": self.inhabitants()[0].pid, **start})
 
     def test_the_log_is_held_by_them_and_not_by_the_launcher(self):
         self.ready()
@@ -826,23 +854,9 @@ class TestInhabitantsWatch(InhabitantsCase):
 
     def test_ordinary_talk_leaves_them_running(self):
         launcher = self.ready()
-        self.say_in_log(self.CALL * INHABITANT_CALLS_PER_HOUR)
+        self.say_in_log(self.CALL * CALLS_PER_HOUR)
         launcher.check_inhabitants()
         self.assertEqual(self.stopped, [])
-
-    def test_too_many_llm_calls_in_an_hour_stops_them_for_good(self):
-        launcher = self.ready()
-        self.say_in_log(self.CALL * 40)
-        launcher.check_inhabitants()
-        self.time = 1800.0
-        self.say_in_log(self.CALL * 21)
-        with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
-            launcher.check_inhabitants()
-        self.assertEqual(self.stopped, self.inhabitants())
-        self.assertIn("inhabitants.log", " ".join(logs.output))
-        self.time = 9000.0
-        launcher.ensure_ready()
-        self.assertEqual(len(self.inhabitants()), 1)
 
     def test_calls_older_than_an_hour_are_forgotten(self):
         launcher = self.ready()
@@ -878,17 +892,9 @@ class TestInhabitantsWatch(InhabitantsCase):
         launcher.check_inhabitants()
         # The first one's agents were ended before the second start, the second now.
         self.assertEqual(self.stopped, self.inhabitants())
-        self.time = 9000.0
+        self.time = 9000.0                      # the calls have aged out
         launcher.ensure_ready()
-        self.assertEqual(len(self.inhabitants()), 2)
-
-    def test_too_many_calls_by_ones_that_already_died_keeps_them_stopped(self):
-        launcher = self.ready()
-        self.say_in_log(self.CALL * 61)
-        self.inhabitants()[0].returncode = 1
-        self.time = 601.0
-        launcher.ensure_ready()
-        self.assertEqual(len(self.inhabitants()), 1)
+        self.assertEqual(len(self.inhabitants()), 3)
 
     def test_a_log_that_cannot_be_read_stops_them(self):
         # Unwatched, nothing would bound what they spend.
@@ -899,7 +905,281 @@ class TestInhabitantsWatch(InhabitantsCase):
         self.assertEqual(self.stopped, self.inhabitants())
         self.time = 9000.0
         launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_they_start_again_once_their_log_can_be_read(self):
+        launcher = self.ready()
+        self.log.unlink()
+        self.log.mkdir()
+        with self.assertLogs("jenbina.minecraft", level="ERROR"):
+            launcher.check_inhabitants()
+            self.time = 9000.0
+            launcher.ensure_ready()
         self.assertEqual(len(self.inhabitants()), 1)
+        self.log.rmdir()
+        launcher.ensure_ready()                 # what was printed meanwhile is unknown: an hour's wait
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.time += 3601.0
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_over_the_limit_they_are_stopped_and_come_back_when_there_is_room(self):
+        launcher = self.ready()
+        self.say_in_log(self.CALL * 61)
+        with self.assertLogs("jenbina.minecraft", level="WARNING") as logs:
+            launcher.check_inhabitants()
+        self.assertIn("60 LLM calls in an hour", " ".join(logs.output))
+        self.assertIn("when there is room", " ".join(logs.output))
+        self.assertEqual(self.stopped, self.inhabitants())
+        self.time = 3000.0
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.time = 3700.0
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_over_the_days_limit_the_warning_names_it(self):
+        launcher = self.ready()
+        for _ in range(7):
+            self.say_in_log(self.CALL * 57)
+            launcher.check_inhabitants()
+            self.time += 3601.0
+        self.assertEqual(self.stopped, [])
+        self.say_in_log(self.CALL * 2)          # 401
+        with self.assertLogs("jenbina.minecraft", level="WARNING") as logs:
+            launcher.check_inhabitants()
+        self.assertIn("400 LLM calls in a day", " ".join(logs.output))
+        self.assertEqual(self.stopped, self.inhabitants())
+
+    @staticmethod
+    def old_rule_stops_them(times):
+        """More than 60 calls within 3600 seconds of a clock that sleeps."""
+        return any(sum(0 <= now - at < 3600.0 for at in times) > 60 for now in times)
+
+    def test_the_night_of_2026_11_19(self):
+        launcher = self.ready()
+        calls = []                                  # (wall, monotonic) of each call
+        for _ in range(36):                         # an hour's restarts look like minutes to a clock that sleeps
+            self.asleep += 900.0
+            self.time += 60.0
+            self.say_in_log(self.CALL * 2)
+            calls += [(self.asleep + self.time, self.time)] * 2
+            launcher.ensure_ready()
+        self.assertTrue(self.old_rule_stops_them([at for _, at in calls]))
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(len(self.counted_calls()), 72)      # the meter did see them
+        self.assertTrue(self.groups[self.inhabitants()[0].pid])
+
+    def test_the_count_survives_a_new_launcher(self):
+        first = self.ready()
+        self.say_in_log(self.CALL * 40)
+        first.check_inhabitants()
+        first.stop()
+        self.time = 601.0
+        again = self.ready()
+        self.say_in_log(self.CALL * 21)
+        again.check_inhabitants()
+        self.assertEqual(self.stopped, self.inhabitants())
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_a_stop_reads_what_was_printed_last(self):
+        launcher = self.ready()
+        self.say_in_log(self.CALL * 7)
+        launcher.stop()
+        self.assertEqual(len(self.counted_calls()), 7)
+
+    def test_the_pause_doubles_until_they_stay(self):
+        launcher = self.ready()
+
+        def die_and_look_at(at):
+            self.inhabitants()[-1].returncode = 1
+            self.time = at
+            launcher.ensure_ready()
+
+        starts = 1
+        for at in (600.0, 1800.0, 4200.0, 7800.0, 11400.0):
+            die_and_look_at(at - 1.0)           # too early
+            self.assertEqual(len(self.inhabitants()), starts, at)
+            self.time = at
+            launcher.ensure_ready()
+            starts += 1
+            self.assertEqual(len(self.inhabitants()), starts, at)
+        self.assertEqual(INHABITANTS_LONGEST_RETRY_SECONDS, 3600)
+        self.time = 11400.0 + 3600.0
+        launcher.ensure_ready()                 # they have stayed for an hour
+        die_and_look_at(self.time + 1.0)        # so a new start is not far off
+        self.assertEqual(len(self.inhabitants()), starts + 1)
+        again = self.time
+        die_and_look_at(again + 599.0)
+        self.assertEqual(len(self.inhabitants()), starts + 1)
+        self.time = again + 600.0               # and the pause is 10 minutes again
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), starts + 2)
+
+    def test_a_sleeping_machine_does_not_count_as_staying(self):
+        launcher = self.ready()
+        self.asleep = 7200.0
+        launcher.check_inhabitants()
+        self.inhabitants()[0].returncode = 1
+        launcher.ensure_ready()                 # two hours later: a second start
+        self.inhabitants()[1].returncode = 1
+        self.asleep += 601.0
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)        # the pause had doubled
+
+    def test_a_new_process_keeps_the_pause(self):
+        self.ready().stop()
+        self.time = 300.0
+        again = self.launcher(dict(self.ENV))
+        again.start()
+        again.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.time = 601.0
+        again.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_a_start_from_the_future_counts_as_now(self):
+        launcher = self.ready()
+        self.inhabitants()[0].returncode = 1
+        self.asleep = -86400.0                  # the clock was set back
+        self.time = 601.0
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 1)
+        self.time += 600.0
+        launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)
+
+    def test_a_stay_that_cannot_be_noted_does_not_lift_the_limit(self):
+        launcher = self.ready()
+        self.time = 3601.0
+        self.say_in_log(self.CALL * 61)
+        replace = os.replace
+
+        def full_disk(source, target):
+            if Path(target) == self.run_file:
+                raise OSError("no space left")
+            replace(source, target)
+
+        with patch("os.replace", side_effect=full_disk):
+            launcher.check_inhabitants()
+        self.assertEqual(self.stopped, self.inhabitants())
+
+    def test_waiting_for_room_is_said_once(self):
+        first = self.ready()
+        self.say_in_log(self.CALL * 61)
+        first.stop()
+        self.time = 601.0
+        with self.assertLogs("jenbina.minecraft", level="INFO") as logs:
+            again = self.launcher(dict(self.ENV))
+            again.start()
+            again.ensure_ready()
+            again.ensure_ready()
+        self.assertEqual(len([line for line in logs.output if "room" in line]), 1)
+        self.assertEqual(len(self.inhabitants()), 1)
+
+    def test_a_damaged_memory_keeps_out_only_its_owner_until_it_is_repaired(self):
+        self.memory("Mira").write_text("{")
+        with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
+            launcher = self.ready()
+            launcher.ensure_ready()
+        self.assertEqual(self.profiles_of(self.inhabitants()[0]), ["tobin.json"])
+        self.assertIn("Mira", " ".join(logs.output))
+        self.assertEqual(len(logs.output), 1)
+        launcher.check_inhabitants()
+        self.assertEqual(self.stopped, [])
+        self.memory("Mira").write_text('{"memory": "", "turns": []}')
+        launcher.check_inhabitants()
+        self.time = 601.0
+        launcher.ensure_ready()
+        self.assertEqual(self.profiles_of(self.inhabitants()[1]), ["mira.json", "tobin.json"])
+
+    def test_with_every_memory_damaged_nobody_is_started(self):
+        for name in ("Mira", "Tobin"):
+            self.memory(name).write_text("{")
+        with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
+            self.ready()
+        self.assertEqual(self.inhabitants(), [])
+        for name in ("Mira", "Tobin"):
+            self.assertIn(name, " ".join(logs.output))
+
+    def test_a_memory_that_cannot_be_written_keeps_out_only_its_owner(self):
+        self.save_memory("Mira", self_prompt="dig", self_prompting_state=1)
+        self.save_memory("Tobin", self_prompt="dig", self_prompting_state=1)
+        replace = os.replace
+
+        def full_disk(source, target):
+            if Path(target) == self.memory("Mira"):
+                raise OSError("no space left")
+            replace(source, target)
+
+        with patch("os.replace", side_effect=full_disk):
+            with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
+                launcher = self.ready()
+        self.assertIn("Mira", " ".join(logs.output))
+        self.assertEqual(self.profiles_of(self.inhabitants()[0]), ["tobin.json"])
+        self.assertEqual(self.saved_memory("Tobin")["self_prompt"], "")
+        launcher.check_inhabitants()            # it can be read, so that is no reason to stop Tobin
+        self.assertEqual(self.stopped, [])
+
+    def test_a_profile_without_a_plain_name_is_left_out(self):
+        (self.profiles / "mira.json").write_text('{"name": "../Mira"}')
+        with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
+            self.ready()
+        self.assertIn("mira.json", " ".join(logs.output))
+        self.assertEqual(self.profiles_of(self.inhabitants()[0]), ["tobin.json"])
+
+    def test_no_file_is_touched_while_one_of_them_is_alive(self):
+        launcher = self.ready()
+        self.save_memory("Mira", memory=ERROR_MEMORIES[0], self_prompt="dig", self_prompting_state=1)
+        written = self.memory("Mira").read_bytes()
+        seen_alive, replaced_while_alive = [], []
+        killpg, replace = self.killpg, os.replace
+
+        def look(pgid, sig):
+            if self.groups.get(pgid):
+                seen_alive.append(self.memory("Mira").read_bytes())
+            return killpg(pgid, sig)
+
+        def watched_replace(source, target):
+            if "bots" in Path(target).parts and any(self.groups.values()):
+                replaced_while_alive.append(target)
+            replace(source, target)
+
+        launcher._killpg = look
+        self.inhabitants()[0].returncode = 1
+        self.time = 601.0
+        with patch("os.replace", side_effect=watched_replace):
+            self.immortal = True
+            with self.assertLogs("jenbina.minecraft", level="ERROR"):
+                launcher.ensure_ready()
+            launcher.check_inhabitants()
+            self.assertEqual(self.memory("Mira").read_bytes(), written)
+            self.immortal = False
+            launcher.ensure_ready()
+        self.assertEqual(len(self.inhabitants()), 2)
+        self.assertTrue(seen_alive)
+        self.assertEqual(set(seen_alive), {written})
+        self.assertEqual(replaced_while_alive, [])
+        self.assertEqual(self.saved_memory("Mira")["self_prompt"], "")      # changed, once nobody lived
+
+    def test_a_good_memory_from_before_the_first_start_is_kept(self):
+        self.save_memory("Mira", memory="Jenbina likes fog.")
+        launcher = self.ready()
+        # Her first summary fails before a minute is over.
+        self.save_memory("Mira", memory=ERROR_MEMORIES[0])
+        self.inhabitants()[0].returncode = 1
+        self.time = 601.0
+        launcher.ensure_ready()
+        self.assertEqual(self.saved_memory("Mira")["memory"], "Jenbina likes fog.")
+
+    def test_mindcraft_somebody_else_started_is_not_limited_and_that_is_said_once(self):
+        self.inhabitants_up = True
+        with self.assertLogs("jenbina.minecraft", level="WARNING") as logs:
+            launcher = self.ready()
+            launcher.ensure_ready()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("not limited", logs.output[0])
+        self.assertEqual(self.inhabitants(), [])
 
     def test_checking_never_raises(self):
         self.launcher().check_inhabitants()
@@ -925,6 +1205,12 @@ class TestInhabitantsWatcher(InhabitantsCase):
             time.sleep(0.01)
         return condition()
 
+    def test_the_watcher_keeps_the_last_good_memory(self):
+        launcher = self.watched()
+        self.save_memory("Mira", memory="Jenbina likes fog.")
+        kept = self.log.with_name("inhabitants-memory.json")
+        self.assertTrue(self.wait_for(lambda: kept.exists() and "fog" in kept.read_text()))
+
     def test_they_are_watched_between_her_looks(self):
         self.watched()
         self.say_in_log(self.CALL * 61)
@@ -934,6 +1220,7 @@ class TestInhabitantsWatcher(InhabitantsCase):
         launcher = self.watched()
         for _ in range(2):
             launcher.stop()
+            self.time += 3601.0                 # past the pause
             launcher.start()
             launcher.ensure_ready()
         self.assertEqual(len(self.inhabitants()), 3)
