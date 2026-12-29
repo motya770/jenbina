@@ -1284,9 +1284,9 @@
     "semantic_hash": ""
   },
   "core/heartbeat/host.py": {
-    "mtime": 1798549859.136201,
-    "seen": 1798550611.324168,
-    "ast_hash": "4fc2809a6ba66a9482cc4317f299443d",
+    "mtime": 1798554682.2092283,
+    "seen": 1798554765.69458,
+    "ast_hash": "999d50933f053095e758213884768be1",
     "semantic_hash": ""
   },
   "core/heartbeat/outreach.py": {
@@ -1332,9 +1332,9 @@
     "semantic_hash": ""
   },
   "tests/test_heartbeat_host.py": {
-    "mtime": 1798549222.635106,
-    "seen": 1798550611.32426,
-    "ast_hash": "4bc1306563ab9928e0e51a843be2a697",
+    "mtime": 1798554647.863751,
+    "seen": 1798554765.69469,
+    "ast_hash": "e1226af92cd4494d510a2cf7166beb31",
     "semantic_hash": ""
   },
   "tests/test_heartbeat_outreach.py": {
@@ -1416,9 +1416,9 @@
     "semantic_hash": ""
   },
   "core/environment/minecraft/provider.py": {
-    "mtime": 1798550433.9228923,
-    "seen": 1798550611.324147,
-    "ast_hash": "607223ce6bdcf62bdc38d97641f7a243",
+    "mtime": 1798554682.2085252,
+    "seen": 1798554765.694556,
+    "ast_hash": "a01f329b38a62b4f4fb526525cbd6599",
     "semantic_hash": ""
   },
   "core/environment/minecraft/scene.py": {
@@ -1596,9 +1596,9 @@
     "semantic_hash": ""
   },
   "tests/test_minecraft_inhabitants.py": {
-    "mtime": 1798549488.8622217,
-    "seen": 1798550611.3242712,
-    "ast_hash": "4f0ef501f0e5238ae1d5b39df5a57a2e",
+    "mtime": 1798554520.4449189,
+    "seen": 1798554765.694704,
+    "ast_hash": "770abee73ac0df5ec6aabed98f8c721a",
     "semantic_hash": ""
   },
   "docs/plans/2026-11-18-minecraft-inhabitants-design.md": {
@@ -1854,9 +1854,9 @@
     "semantic_hash": ""
   },
   "core/friends/move.py": {
-    "mtime": 1798549873.0389423,
-    "seen": 1798550611.324162,
-    "ast_hash": "63b53bf921f2f7a25fc0977fe9d96f78",
+    "mtime": 1798554682.208091,
+    "seen": 1798554765.694572,
+    "ast_hash": "b5a52978800b06d974d88c2d575a85c4",
     "semantic_hash": ""
   },
   "core/friends/names.py": {
@@ -1866,9 +1866,9 @@
     "semantic_hash": ""
   },
   "core/friends/store.py": {
-    "mtime": 1798548358.3803654,
-    "seen": 1798550611.324163,
-    "ast_hash": "9356bfd1fa86936a98c8ca814726c68a",
+    "mtime": 1798554698.4758906,
+    "seen": 1798554765.694574,
+    "ast_hash": "7b3396e100d7f7142971b853514031aa",
     "semantic_hash": ""
   },
   "core/pages/7_\ud83d\udc8c_Friends.py": {
@@ -1896,9 +1896,9 @@
     "semantic_hash": ""
   },
   "tests/test_friends_move.py": {
-    "mtime": 1798549725.8386319,
-    "seen": 1798550611.324254,
-    "ast_hash": "bbd8ec757330b51fd41c990a9431a8b8",
+    "mtime": 1798554520.4443085,
+    "seen": 1798554765.6946838,
+    "ast_hash": "42c2284edcb59823d8b3635ef8870a26",
     "semantic_hash": ""
   },
   "tests/test_friends_page.py": {
@@ -1908,9 +1908,9 @@
     "semantic_hash": ""
   },
   "tests/test_friends_store.py": {
-    "mtime": 1798548317.1596851,
-    "seen": 1798550611.324256,
-    "ast_hash": "1f54ebb38c5ee5336fe72145040a841b",
+    "mtime": 1798554520.4438899,
+    "seen": 1798554765.694686,
+    "ast_hash": "eff87a81dd9252bcbb97a502d70694d7",
     "semantic_hash": ""
   },
   "tests/test_minecraft_speech.py": {
