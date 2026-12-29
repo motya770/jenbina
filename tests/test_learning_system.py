@@ -272,6 +272,15 @@ class TestLearningSystem(unittest.TestCase):
         self.assertEqual(exp.action_taken, "eat food")
         self.assertIn("hunger", exp.needs_delta)
 
+    def test_a_failure_without_a_prediction_weakens_the_lessons_it_applied(self):
+        # Satisfaction rose for some other reason: without failed it would read as a success.
+        for failed, weakened in ((False, False), (True, True)):
+            lesson = Lesson("Eating helps", "action_outcome", "when hungry", "eat food")
+            self.system.lessons = [lesson]
+            before = lesson.confidence
+            self.system.record_experience(**make_experience(), lesson_ids=[lesson.id], failed=failed)
+            self.assertEqual(lesson.confidence < before, weakened, failed)
+
     def test_record_experience_calculates_deltas(self):
         """Test that deltas are computed correctly"""
         kwargs = make_experience(

@@ -27,7 +27,7 @@ from core.friends.store import FriendStore, FriendView, Message, inhabitant_id
 from core.heartbeat.rhythm import RhythmConfig
 from core.heartbeat.store import BeingStore, NotOwner
 from core.person.person import Person
-from core.timeline import EventLog
+from core.timeline import LifeEventLog
 from test_simulation_runner import build_env
 from test_minecraft_world import HOME, NOON, FakeBridge, FakeResponse, ProviderCase, observation
 
@@ -873,7 +873,7 @@ class TestBeatWithCompany(unittest.TestCase):
         self.friends = friend_store(self)
         self.context = {
             "simulation_history": [], "jenbina_location": "Jenbina's House", "debug_iterations": [],
-            "event_log": EventLog(), "sleep_config": RhythmConfig(),
+            "event_log": LifeEventLog(self.friends.being, owner=OWNER), "sleep_config": RhythmConfig(),
             "world_provider": self.world, "world_memory": {},
             "friends": self.friends.as_owner(OWNER),
         }
@@ -907,8 +907,8 @@ class TestBeatWithCompany(unittest.TestCase):
         self.assertIn(("say", "Mira", "Hello Mira"), self.bridge.calls)
         self.assertEqual(result["matched_action"], "socialize")
         self.assertEqual(result["action_decision"]["outcome"], "I talked with Mira and got one answer.")
-        event = next(e for e in self.context["event_log"].recent() if e.kind == "action")
-        self.assertEqual(event.detail["outcome"], "I talked with Mira and got one answer.")
+        event = next(e for e in self.context["event_log"].recent() if e.kind == "contact")
+        self.assertEqual(event.detail["sentence"], "I talked with Mira and got one answer.")
         self.assertEqual([m.text for m in self.friends.messages(MIRA)], ["Hello Mira", "Hi!"])
 
     def test_a_talk_is_not_also_recorded_as_a_simulated_social_action(self):
@@ -930,6 +930,11 @@ class TestBeatWithCompany(unittest.TestCase):
         self.assertEqual(result["action_decision"]["outcome"], "I spoke to Mira but got no answer.")
         self.assertEqual(self.kinds(), [])
 
+    def test_a_contact_is_one_event(self):
+        self.run_beat()
+        kinds = [e.kind for e in self.context["event_log"].recent()]
+        self.assertEqual((kinds.count("contact"), kinds.count("action")), (1, 0))
+
     def test_a_beat_whose_talk_another_owner_would_have_saved_is_abandoned(self):
         being = self.friends.being
         being.release_lease(OWNER)
@@ -945,7 +950,7 @@ class TestBeatWithCompany(unittest.TestCase):
                           side_effect=sqlite3.OperationalError("database is locked")):
             with self.assertRaises(self.runner.BeatFailed):
                 self.run_beat()
-        self.assertLessEqual(needs.get_need_satisfaction("friendship"), 40.0)
+        self.assertEqual(needs.get_need_satisfaction("friendship"), 40.0)
         self.assertEqual(self.kinds(), [])
         self.assertEqual({e.kind for e in self.context["event_log"].recent()} & {"action", "contact"}, set())
 

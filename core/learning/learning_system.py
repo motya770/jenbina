@@ -234,6 +234,7 @@ class LearningSystem:
         prediction=None,
         outcome=None,
         comparison=None,
+        failed: bool = False,
     ) -> Experience:
         """Record an action's before and after, learn from it, and sometimes
         extract lessons.
@@ -241,7 +242,8 @@ class LearningSystem:
         ``prediction``, ``outcome`` and ``comparison`` (``core/learning/
         prediction.py`` objects or their dicts) are what she expected, what
         happened and how far they differed; without a comparison the
-        experience has no prediction and lessons are judged by satisfaction.
+        experience has no prediction and lessons are judged by satisfaction,
+        unless the action ``failed``: then the ones it applied are weakened.
         """
         needs_delta = {k: needs_after.get(k, 0) - needs_before.get(k, 0) for k in needs_before}
         emotions_delta = {k: emotions_after.get(k, 0) - emotions_before.get(k, 0) for k in emotions_before}
@@ -278,7 +280,7 @@ class LearningSystem:
         self._experiences_since_early_extraction += 1
 
         # Reinforce / contradict existing lessons with new experience
-        self.reinforce_or_contradict_lessons(exp)
+        self.reinforce_or_contradict_lessons(exp, failed)
 
         # Extract new lessons periodically; a strong surprise brings the
         # extraction forward (bounded by SURPRISE_EXTRACTION_COOLDOWN).
@@ -365,7 +367,7 @@ class LearningSystem:
         while lesson.id in taken:
             lesson.id = new_lesson_id()
 
-    def reinforce_or_contradict_lessons(self, experience: Experience):
+    def reinforce_or_contradict_lessons(self, experience: Experience, failed: bool = False):
         """Check each active lesson against a new experience.
 
         The lessons the decision named (``experience.lesson_ids``) are the
@@ -376,12 +378,13 @@ class LearningSystem:
 
         With a checked prediction, an applied lesson is reinforced when the
         prediction held and contradicted when it failed. Only without one is
-        the change in satisfaction the judge.
+        the change in satisfaction the judge, and an action that ``failed``
+        contradicts whatever the satisfaction did.
         """
         sat_delta = experience.overall_satisfaction_after - experience.overall_satisfaction_before
         held = getattr(experience, "prediction_held", None)
         rule = "satisfaction" if held is None else "prediction"
-        good = sat_delta >= 0 if held is None else held
+        good = (sat_delta >= 0 and not failed) if held is None else held
         action_lower = experience.action_taken.lower()
         ids = getattr(experience, "lesson_ids", None)
         named = set(ids) if ids is not None else None
