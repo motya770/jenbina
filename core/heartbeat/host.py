@@ -35,6 +35,7 @@ logger = logging.getLogger("jenbina.heartbeat")
 # How long interpreter exit waits for the mind lock before abandoning a beat.
 EXIT_PATIENCE_SECONDS = 3.0
 PULSE_THREAD = "jenbina-pulse"
+PULSE_JOIN_SECONDS = 5.0      # the longest stop() waits for a pulse to end
 # Renews the lease for one moment taken by a host that runs no threads.
 MOMENT_PULSE_THREAD = "jenbina-moment-pulse"
 
@@ -382,8 +383,15 @@ class JenbinaHost:
 
     def _join_threads(self, timeout: float | None = None) -> None:
         for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(timeout)
+            if thread is threading.current_thread():
+                continue
+            limit = timeout
+            if thread.name == PULSE_THREAD:
+                # The pulse may be waiting for a lock that this thread held when
+                # a signal interrupted it, so it is never waited for without
+                # end. The lease fences whatever it writes afterwards.
+                limit = PULSE_JOIN_SECONDS if timeout is None else min(timeout, PULSE_JOIN_SECONDS)
+            thread.join(limit)
         self._threads = []
 
     def stop(self, patience: float | None = None) -> None:
@@ -394,7 +402,8 @@ class JenbinaHost:
         quitting the process never hangs behind a minute of LLM calls.
 
         It may run on a thread a Ctrl-C interrupted, so it waits for no lock
-        that thread could hold unless the lock is reentrant.
+        that thread could hold unless the lock is reentrant, and only so long
+        for a pulse that may be waiting for one.
         """
         with self._tenure_lock:
             self._stopping += 1

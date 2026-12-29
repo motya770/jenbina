@@ -15,7 +15,7 @@ from core.auth.user_db import UserDatabase
 from core.friends.store import OwnedFriends
 from core.heartbeat.being import BeingStateError
 from core.heartbeat.host import (
-    _PROCESS_HOST, ChatRefused, JenbinaHost, NotHostingError, process_host,
+    _PROCESS_HOST, PULSE_THREAD, ChatRefused, JenbinaHost, NotHostingError, process_host,
 )
 from core.heartbeat.rhythm import (
     ASLEEP, AWAKE, BEAT, FALL_ASLEEP, SLEEP_TICK, WAIT, WAKE, RhythmConfig, Step,
@@ -1289,6 +1289,41 @@ class TestOnePassAtATime(HostCase):
             self.advance(minutes=15)
             self.assertTrue(beaten.acquire(timeout=5))                # and it beats
             self.host.stop()
+
+
+class TestStopOnAnInterruptedThread(HostCase):
+    def test_stop_returns_when_the_pulse_waits_for_a_lock_this_thread_holds(self):
+        # run_heartbeat calls stop() from its signal handler, on top of whatever
+        # its thread was doing: here, marking her alive.
+        self.host.config = RhythmConfig(loop_period_seconds=0.01)
+        waiting = threading.Event()
+        mark = self.host._mark_alive
+
+        def marking(now):
+            if threading.current_thread().name == PULSE_THREAD:
+                waiting.set()
+            mark(now)
+
+        returned = threading.Event()
+
+        def interrupted():
+            with self.host._alive_lock:
+                self.host._start_thread(self.host._pulse_loop, PULSE_THREAD, self.host._tenure)
+                self.assertTrue(waiting.wait(10))
+                self.host.stop()
+                returned.set()
+
+        with patch.object(self.host, "_mark_alive", side_effect=marking), \
+                patch("core.heartbeat.host.PULSE_JOIN_SECONDS", 0.2, create=True):
+            thread = threading.Thread(target=interrupted, daemon=True)
+            thread.start()
+            stuck = not returned.wait(10)
+            if stuck:
+                self.host._alive_lock.release()     # or the whole run would hang with it
+            thread.join(10)
+        self.assertFalse(stuck, "stop() never returned")
+        self.assertFalse(self.host.hosting)
+        self.assertEqual(self.store.lease_owner(), "")
 
 
 class TestAbandonedBeat(HostCase):
