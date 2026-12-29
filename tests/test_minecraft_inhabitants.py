@@ -397,6 +397,32 @@ class TalkCase(ProviderCase):
         return self.memory["minecraft"]
 
 
+class TestOverheardWaitsForATalk(TalkCase):
+    """What she overheard reaches her voice in the next talk that happens."""
+
+    def test_a_talk_that_never_happened_uses_nothing_up(self):
+        cases = {
+            "her voice finds no words": (scripted_voice(), []),
+            "they are not there": (scripted_voice(("Hello", True)), ["offline"]),
+            "the world is lost on the first line": (scripted_voice(("Hello", True)), [WorldUnavailable("gone")]),
+        }
+        for label, (voice, replies) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                self.mine.overheard([("Mira", "Come to my house", True)], NOON)
+                self.bridge.replies = replies
+                outcome = self.talk(voice)
+                self.assertFalse(outcome.contact.delivered)
+                self.assertEqual([m.text for m in self.friends.view(MIRA).overheard], ["Come to my house"])
+
+    def test_a_talk_that_happened_uses_it_once(self):
+        self.mine.overheard([("Mira", "Come to my house", True)], NOON)
+        self.bridge.replies = [[]]
+        outcome = self.talk(scripted_voice(("Hello", True)))
+        self.assertTrue(outcome.contact.delivered)
+        self.assertEqual(self.friends.view(MIRA).overheard, ())
+
+
 class TestTalk(TalkCase):
     def test_an_answered_talk_is_social_contact(self):
         self.bridge.replies = [["Hi!"], ["Bye."]]

@@ -440,7 +440,9 @@ class MinecraftWorld:
         contact = friends.record_talk(
             Contact(friend_id, name, "talk", delivered=delivered, answered=answered > 0,
                     answers=answered, problem=problem),
-            lines, place, now, heard=shown)
+            lines, place, now,
+            # In a talk that never happened nothing was taken up: it waits for the next.
+            heard=shown if delivered else ())
         # After the talk itself, so the friend's page reads in order.
         self._hear(own, friends, heard, now)
         if contact.answered:
