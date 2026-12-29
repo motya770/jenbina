@@ -1290,7 +1290,9 @@ class TestOnePassAtATime(HostCase):
 class TestAbandonedBeat(HostCase):
     """The real runner, with ScriptedLLM and a fake Minecraft world."""
 
-    def run_a_beat(self, take_over: bool):
+    def run_a_beat(self, take_over: str | None):
+        """``take_over``: when another process takes her, during the "emotion"
+        analysis or while the "message" is written; ``None`` for never."""
         import core.simulation_runner as runner
         from core.cognition.meta_cognition import MetaCognitiveSystem
         from core.environment.minecraft import MinecraftWorld
@@ -1309,19 +1311,27 @@ class TestAbandonedBeat(HostCase):
         self.assertTrue(host.start(threads=False))
         at = {}
 
+        def taken():
+            self.store.release_lease(host.owner)
+            self.assertTrue(self.store.acquire_lease("other:1:zz", self.now, STALE).acquired)
+
         def emotion(**kwargs):
-            if take_over:
-                self.store.release_lease(host.owner)
-                self.assertTrue(self.store.acquire_lease("other:1:zz", self.now, STALE).acquired)
+            if take_over == "emotion":
+                taken()
             at["events"] = [e["id"] for e in self.store.get_events()]
             at["calls"] = len(bridge.calls)
             at["state"] = self.store.load_state()
             return {"joy": 5}
 
+        def message(*args, **kwargs):
+            if take_over == "message":
+                taken()
+            return "Hello you"
+
         with patch.object(runner, "analyze_emotion_impact", side_effect=emotion) as analysed, \
                 patch("core.heartbeat.host.choose_outreach_target", return_value=(1, "user:1")), \
                 patch.object(runner, "_check_proactive_triggers", return_value={"why": "lonely"}), \
-                patch.object(runner, "generate_proactive_message", return_value="Hello you") as write, \
+                patch.object(runner, "generate_proactive_message", side_effect=message) as write, \
                 patch.object(runner, "get_llm"), \
                 patch.object(self.user_db, "store_message") as sent:
             host.tick()
@@ -1329,7 +1339,7 @@ class TestAbandonedBeat(HostCase):
         return host, bridge, at, write, sent
 
     def test_an_abandoned_beat_leaves_nothing_behind(self):
-        host, bridge, at, write, sent = self.run_a_beat(take_over=True)
+        host, bridge, at, write, sent = self.run_a_beat(take_over="emotion")
         self.assertEqual([e["id"] for e in self.store.get_events()], at["events"])
         write.assert_not_called()
         sent.assert_not_called()
@@ -1339,8 +1349,16 @@ class TestAbandonedBeat(HostCase):
         self.assertFalse(host.hosting)
         self.assertEqual(self.store.lease_owner(), "other:1:zz")
 
+    def test_a_takeover_while_the_message_is_written_sends_nothing(self):
+        host, bridge, at, write, sent = self.run_a_beat(take_over="message")
+        write.assert_called_once()
+        sent.assert_not_called()
+        self.assertNotIn("user:1", host.person.conversations)
+        self.assertEqual(self.store.load_state(), at["state"])
+        self.assertFalse(host.hosting)
+
     def test_the_same_beat_left_alone_writes_and_sends(self):
-        host, bridge, at, write, sent = self.run_a_beat(take_over=False)
+        host, bridge, at, write, sent = self.run_a_beat(take_over=None)
         self.assertGreater(len(self.store.get_events()), len(at["events"]))
         write.assert_called_once()
         sent.assert_called_once()
