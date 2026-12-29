@@ -135,21 +135,34 @@ started with; it is the only key of hers they are given. What they print goes
 to `minecraft/logs/inhabitants.log`.
 
 **What she does with them.** Her scene says who is near and who is elsewhere
-in the world, and quotes what they said since she last looked. She can choose
-to talk with one: she walks up if they are near, or messages them across the
-world, and they exchange up to three lines each inside that one beat. She
-begins no new line after 90 seconds; she can stay logged in a little longer
-than that while a line of hers is still being written. She
-remembers who she has met and the last things they said to each other, and a
-talk counts as social contact only when she was answered. A talk appears on
-her timeline as an action whose outcome is what was said.
+in the world, and who said something to her or nearby since she last looked,
+without the words. She can choose to talk with one: she walks up if they are
+near, or messages them across the world, and they exchange up to three lines
+each inside that one beat. She begins no new line after 90 seconds; she can
+stay logged in a little longer than that while a line of hers is still being
+written. She remembers who she has met, and a talk counts as social contact
+only when she was answered. A talk appears on her timeline as one row saying
+who it was and whether they answered; the row opens to what was said, and the
+app's Friends page shows each whole exchange.
+
+**Where their words go.** What an inhabitant says is kept in the friend tables
+(beside her state in `users.db`) and nowhere else. The words are taken out of
+every answer of the bridge as it arrives, before anything else reads it. Only
+two things read them: her voice for that inhabitant, and the pages that show
+the exchange. The rest of her mind gets facts, such as "I talked with Mira and
+got two answers." So what is said in the game never changes what she decides,
+beyond the fact that someone spoke. At the first start after an update from an
+older version, what she knew of the inhabitants is moved into these tables once,
+and her short-term memory, thoughts and recent history, which may quote them,
+are cleared.
 
 **What stays private.** Her lines in the game are written by a prompt that
-reads her name, her lowest needs, her strongest feelings, the scene, what she
-knows of that inhabitant and their own earlier words. It never reads her
-conversations with people, her working memory or her memories, so nothing you
-tell her in the app can be repeated in the game. What an inhabitant says
-reaches her only as quoted speech; it never chooses her actions.
+reads her name, her lowest needs, her strongest feelings, the scene and, from
+the friend tables, how close she is to that inhabitant and what the two of them
+said. It never reads her conversations with people, her working memory, her
+memories or anyone's person model, so nothing you tell her in the app can be
+repeated in the game. What an inhabitant says reaches that prompt only as quoted
+speech; it never chooses her actions.
 
 **What it costs.** An inhabitant asks its LLM only when it is spoken to: one
 call for each line of hers. Ten idle minutes cost nothing. She begins at most
@@ -185,6 +198,7 @@ the world they answer whispers only.
   or changed while any of the last ones still lives.
 - A look at the world that misses one of them is logged; after a day it is a
   warning, once a day.
+- Mindcraft's control page listens on `localhost:3011` only.
 
 **What they remember.** Mindcraft keeps each one's own notes in
 `minecraft/mindcraft/bots/<Name>/`. Her mind never changes Mindcraft's code; the
@@ -198,8 +212,6 @@ with an error in the log, until it is repaired or removed; the other still comes
 
 Mindcraft that you started yourself is used as it is. It is not limited, which
 her mind logs as a warning.
-
-- Its control page listens on `localhost:3011` only.
 
 ## Watching her
 
@@ -267,9 +279,10 @@ crafting table, wooden and stone tools, a furnace), mine stone, hunt, eat,
 drink, dig a burrow, walk home, rest, and go to sleep. An action is offered
 only when the world makes it possible. Home is where she first arrived.
 
-With others in the world she can also talk with one of them. She is shown
-what players say, as quoted speech; the only thing she ever says in the game
-is her own line in a talk, as a whisper to the one she is talking with.
+With others in the world she can also talk with one of them. She is told that
+a player spoke, not what they said (see [Company](#company)); the only thing
+she ever says in the game is her own line in a talk, as a whisper to the one
+she is talking with.
 
 ## Checking it by hand
 

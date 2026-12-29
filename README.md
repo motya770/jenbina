@@ -114,7 +114,8 @@ Jenbina is one being, not a simulation someone steps through:
 ### The Home Screen
 One screen answers two questions: what is she doing right now, and what happened between you and in her day.
 
-- **Timeline** — your conversation interleaved with her persisted life events: thoughts, actions, mood changes, goals, plans, moves, sleep, waking, and gaps.
+- **Timeline** — your conversation interleaved with her persisted life events: thoughts, actions, mood changes, goals, plans, moves, sleep, waking, gaps, and her talks with friends, which open to what was said.
+- **Friends** — a page with each friend of hers: how close they are, in words, and everything the two of them said.
 - **Status rail** — live cards for what she is doing now (with her portrait and vitals), her heartbeat, and her mind (goals, plans, lessons, and what she knows about you).
 - A Blade Runner 2049-inspired skin; debug material lives on separate pages.
 
@@ -139,7 +140,7 @@ She remembers her own days. Every moment she lives is already on her timeline; h
 - **When she decides** — before each decision she recalls the five episodes that best fit the moment (her place, the time of day, her lowest needs, her goals and plan), ranked by recency, importance and relevance, plus her last day summaries. Recall is plain Python over her recent life events: no LLM call and a few milliseconds per beat.
 - **When she talks** — a chat reply is given her last days and the three moments the message calls up.
 - **When she sleeps** — falling asleep, she looks back on the day with one LLM call: a few sentences, what she learned and the mood of the day. It is kept as that day's summary, appears on her timeline, and what she learned shapes her values. A being kept awake looks back once a day at 04:00.
-- **Only her own life** — every account sees the same Jenbina, so this memory never holds anything from a chat: no message, no name, no dossier or insight. A message is only used to search it. In her Minecraft world she remembers that she talked and with whom, never what a player said.
+- **Only her own life** — every account sees the same Jenbina, so this memory never holds anything from a chat: no message, no name, no dossier or insight. A message is only used to search it. In her Minecraft world she remembers that she talked, with whom and whether they answered, never what was said.
 
 ### Hybrid Memory System (not on the live path)
 `HybridMemorySystem` is an earlier design that is built only in tests; the live being uses the memory above and per-person chat memory. Three databases working together to mirror how human memory works:
@@ -170,7 +171,7 @@ Jenbina lives in one of two worlds, chosen with `JENBINA_WORLD`.
 - She can look around, explore, chop wood, craft tools, mine stone, hunt, eat, drink, dig a shelter, walk home, rest, and sleep.
 - Her inventory, her body and everything she changed are still there on the next beat. Her hunger follows her food bar, so she has to find food and eat it.
 - Her world starts with her: her mind starts the Minecraft server and the bridge when it starts, and stops them when it stops.
-- She need not be alone there. Mira and Tobin, two [Mindcraft](https://github.com/mindcraft-bots/mindcraft) agents, can live in the same world. She sees who is near, is shown what they said, and can talk with one of them inside a beat; she remembers who she has met. Her lines there are written by a prompt that reads nothing told to her in private.
+- She need not be alone there. Mira and Tobin, two [Mindcraft](https://github.com/mindcraft-bots/mindcraft) agents, can live in the same world. She sees who is near and who spoke, and can talk with one of them inside a beat; she remembers who she has met. What a friend says is kept in one place: her voice for that friend reads it and you can read it on the app's pages, while the rest of her mind gets only the facts. Her lines there are written by a prompt that reads nothing told to her in private.
 - You can watch her in a browser, and no Minecraft account is needed.
 
 ```
@@ -213,6 +214,7 @@ jenbina/
 │   ├── simulation_runner.py  # One beat of her life, with no UI
 │   ├── connect.py            # LLM provider connections
 │   ├── heartbeat/            # One shared being: host, rhythm, sleep, storage
+│   ├── friends/              # Her friends: what they said, how close they are, the one-time move
 │   ├── timeline/             # The log of her life events
 │   ├── person/               # Persona representation & state
 │   ├── needs/                # Maslow's hierarchy implementation
@@ -232,7 +234,7 @@ jenbina/
 │   ├── interaction/          # Chat handler & guardrails
 │   ├── auth/                 # Firebase auth & user database
 │   ├── ui/                   # Timeline, status rail, theme, sprites
-│   └── pages/                # Environment, Console, Debug Info, Admin
+│   └── pages/                # Environment, Console, Debug Info, Admin, Friends
 ├── minecraft/                # Her Minecraft world
 │   ├── bridge/               # Node bridge (Mineflayer): her body in the world
 │   ├── setup_server.sh       # Download and configure the private server
