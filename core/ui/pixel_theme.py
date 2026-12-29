@@ -135,11 +135,13 @@ def action_icon(action: str) -> str:
 
 
 def event_html(kind: str, title: str, meta: str = "", details: tuple | None = None,
-               badge: str | None = None, icon: str | None = None) -> str:
+               badge: str | None = None, icon: str | None = None,
+               details_html: tuple | None = None) -> str:
     """One timeline row for a life event: a kind tag, the title, then badge and meta.
 
     ``details`` is ``(summary, body)`` rendered as a native ``<details>``;
-    ``badge`` is trusted HTML (build it with ``delta_badge_html``). ``icon`` is
+    ``badge`` is trusted HTML (build it with ``delta_badge_html``), as is the
+    body of ``details_html``, a second ``(summary, body)`` for markup. ``icon`` is
     accepted for backward compatibility and ignored: rows carry a text tag
     (``EVENT_TAGS``) instead of a pixel icon. Everything else is escaped.
     """
@@ -155,7 +157,9 @@ def event_html(kind: str, title: str, meta: str = "", details: tuple | None = No
         parts.append(f'<span class="px-event-meta">{html.escape(meta)}</span>')
     if details:
         summary, body = details
-        body_html = html.escape(body).replace("\n", "<br>")
+        details_html = (summary, html.escape(body).replace("\n", "<br>"))
+    if details_html:
+        summary, body_html = details_html
         parts.append(
             f"<details><summary>{html.escape(summary)}</summary>"
             f'<div class="px-event-body">{body_html}</div></details>'
@@ -879,6 +883,51 @@ PIXEL_CSS = """
     margin-top: 4px;
     font-size: 14px;
     color: var(--br-muted);
+}
+.px-friend {
+    display: flex;
+    align-items: baseline;
+    column-gap: 10px;
+    margin: 18px 0 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid rgba(var(--her-rgb), .55);
+}
+.px-friend-name {
+    font-size: 20px;
+}
+.px-friend-close {
+    font-family: var(--br-data);
+    font-size: 11px;
+    letter-spacing: .04em;
+    color: var(--br-her);
+}
+.px-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 10px;
+    padding: 3px 0;
+}
+.px-line-who {
+    flex: 0 0 9rem;
+    font-family: var(--br-data);
+    font-size: 11px;
+    letter-spacing: .04em;
+    color: var(--br-ice);
+}
+.px-line-her .px-line-who {
+    color: var(--br-her);
+}
+.px-line-text {
+    flex: 1 1 12rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.px-line-when {
+    font-family: var(--br-data);
+    font-size: 11px;
+    color: var(--br-muted);
+    white-space: nowrap;
 }
 .px-marker {
     display: flex;

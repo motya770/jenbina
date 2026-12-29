@@ -7,15 +7,17 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 import streamlit as st
 import streamlit.components.v1 as components
 
+from core.friends.store import Message
 from core.timeline import (
     ACTION, BODY, CONTACT, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, SURPRISE, THOUGHT, WAKE, TimelineEvent,
     lessons_text,
 )
+from core.ui.friends import exchange_html
 from core.ui.pixel_theme import action_icon, delta_badge_html, event_html, marker_html
 from core.ui.sprites import USER_AVATAR, avatar_path
 
@@ -146,7 +148,8 @@ def _number(value) -> float:
         return 0.0
 
 
-def _event_row_html(item: TimelineItem) -> str:
+def _event_row_html(item: TimelineItem,
+                    words: Optional[Callable[[Sequence[int]], list[Message]]] = None) -> str:
     detail = (item.event.detail if item.event is not None else None) or {}
     if item.kind == THOUGHT:
         head, rest = first_sentence(item.text)
@@ -161,11 +164,21 @@ def _event_row_html(item: TimelineItem) -> str:
             icon=action_icon(str(detail.get("action", "") or "")),
             details=("why?", body) if body else None,
         )
+    if item.kind == CONTACT and words is not None:
+        # The event holds only the ids: the words stay in the friend tables.
+        ids = detail.get("message_ids")
+        messages = words(ids) if isinstance(ids, list) and ids else []
+        if messages:
+            exchange = exchange_html(messages, str(detail.get("name") or "Friend"))
+            return event_html(CONTACT, item.text, meta=item.meta,
+                              details_html=("what was said", exchange))
     return event_html(item.kind, item.text, meta=item.meta)
 
 
-def render_timeline(items: list[TimelineItem]) -> None:
-    """Render the rows in order; an empty list shows the empty-state marker."""
+def render_timeline(items: list[TimelineItem],
+                    words: Optional[Callable[[Sequence[int]], list[Message]]] = None) -> None:
+    """Render the rows in order; an empty list shows the empty-state marker.
+    ``words`` reads a friend's messages by id, for the rows about a contact."""
     if not items:
         st.markdown(marker_html(EMPTY_TEXT), unsafe_allow_html=True)
         return
@@ -182,9 +195,11 @@ def render_timeline(items: list[TimelineItem]) -> None:
                 st.caption(item.meta)
         else:
             try:
-                row = _event_row_html(item)
+                row = _event_row_html(item, words)
             except Exception as exc:  # noqa: BLE001 - one bad row must not blank the page
-                print(f"timeline: could not render {item.kind} row: {exc}")
+                # An error from a contact's words may quote them: name its type only.
+                problem = type(exc).__name__ if item.kind == CONTACT else exc
+                print(f"timeline: could not render {item.kind} row: {problem}")
                 row = event_html(item.kind, item.text, meta=item.meta)
             st.markdown(row, unsafe_allow_html=True)
 

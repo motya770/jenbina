@@ -381,7 +381,7 @@ class TestRenderTimeline(unittest.TestCase):
         self.assertIn("<summary>more</summary>", long_html)
         self.assertNotIn("<details", short_html)
 
-    def test_a_contact_row_shows_its_title_only(self):
+    def test_a_contact_row_shows_its_title_only_without_words(self):
         talk = make_contact(Contact("minecraft:Mira", "Mira", "talk", delivered=True, answered=True,
                                     answers=1, message_ids=(1, 2)), "Home")
         with patch("core.ui.timeline.st") as st:
