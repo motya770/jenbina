@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.auth.user_db import UserDatabase
+from core.friends.contact import Contact
 from core.timeline import (
     GAP,
     KINDS,
@@ -23,6 +24,7 @@ from core.timeline import (
     format_duration,
     lessons_text,
     make_action,
+    make_contact,
     make_goal,
     make_gap,
     make_mood,
@@ -254,6 +256,18 @@ class TestBuildTimeline(unittest.TestCase):
         items = build_timeline([], events, filter_name="Her day")
         self.assertEqual([item.kind for item in items if item.kind != "marker"], ["sleep", "wake", "gap"])
 
+    def test_a_contact_is_part_of_her_day_and_marks_its_time_and_place(self):
+        talk = make_contact(Contact("minecraft:Mira", "Mira", "talk", delivered=True, answered=True,
+                                    answers=1), "Home")
+        talk.created_at = datetime(2026, 10, 27, 20, 0)
+        msgs = [Msg(datetime(2026, 10, 27, 22, 0), "Matt", "a", "text")]
+        day = build_timeline(msgs, [talk], filter_name="Her day")
+        self.assertEqual([i.kind for i in day], ["marker", "contact"])
+        items = build_timeline(msgs, [talk])
+        self.assertEqual([i.kind for i in items], ["marker", "contact", "marker", "user"])
+        self.assertEqual(items[0].text, "20:00 · Home")
+        self.assertEqual(items[2].text, "22:00 · Home")
+
     def test_merges_by_time_and_detects_speakers(self):
         msgs = [Msg(T, "person", "hi", "greeting"), Msg(T + timedelta(minutes=3), "Matt", "hello", "text")]
         evs = [make_thought("x", "Quiet.")]
@@ -349,6 +363,17 @@ class TestRenderTimeline(unittest.TestCase):
             short_html = st.markdown.call_args_list[-1].args[0]
         self.assertIn("<summary>more</summary>", long_html)
         self.assertNotIn("<details", short_html)
+
+    def test_a_contact_row_shows_its_title_only(self):
+        talk = make_contact(Contact("minecraft:Mira", "Mira", "talk", delivered=True, answered=True,
+                                    answers=1, message_ids=(1, 2)), "Home")
+        with patch("core.ui.timeline.st") as st:
+            render_timeline(build_timeline([], [talk]))
+        row = st.markdown.call_args_list[-1].args[0]
+        self.assertIn("px-event-contact", row)
+        self.assertIn(">FRIEND</span>", row)
+        self.assertIn("Jenbina talked with Mira and got one answer.", row)
+        self.assertNotIn("<details", row)
 
     def test_unknown_kind_renders_title(self):
         ev = TimelineEvent(kind="mystery", title="Something happened")

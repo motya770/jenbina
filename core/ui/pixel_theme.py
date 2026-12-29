@@ -110,6 +110,7 @@ EVENT_TAGS = {
     "gap": "GAP",
     "body": "BODY",
     "surprise": "SURPRISE",
+    "contact": "FRIEND",
 }
 GENERIC_EVENT_TAG = "EVENT"
 

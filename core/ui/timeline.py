@@ -13,7 +13,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from core.timeline import (
-    ACTION, BODY, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, SURPRISE, THOUGHT, WAKE, TimelineEvent, lessons_text,
+    ACTION, BODY, CONTACT, GAP, GOAL, MOOD, MOVE, PLAN, SLEEP, SURPRISE, THOUGHT, WAKE, TimelineEvent,
+    lessons_text,
 )
 from core.ui.pixel_theme import action_icon, delta_badge_html, event_html, marker_html
 from core.ui.sprites import USER_AVATAR, avatar_path
@@ -26,7 +27,7 @@ EMPTY_TEXT = "Nothing yet. Say hi, or let her live."
 OUTREACH_META = "she reached out first"
 OUTREACH_TYPES = ("greeting", "proactive")
 MESSAGE_KINDS = ("user", "jenbina")
-HER_DAY_KINDS = frozenset({ACTION, MOVE, GOAL, PLAN, MOOD, SLEEP, WAKE, GAP, BODY, SURPRISE})
+HER_DAY_KINDS = frozenset({ACTION, CONTACT, MOVE, GOAL, PLAN, MOOD, SLEEP, WAKE, GAP, BODY, SURPRISE})
 
 _SENTENCE_END = re.compile(r"[.!?…](?:\s|$)")
 
@@ -105,7 +106,7 @@ def build_timeline(messages, events, person_name: str = "Jenbina", filter_name: 
     actions = []
     for event in events or []:
         rows.append((event.created_at, 0, TimelineItem(event.kind, event.created_at, event.title, _hhmm(event.created_at), event)))
-        if event.kind == ACTION:
+        if event.kind in (ACTION, CONTACT):       # both say where she was
             actions.append(event)
     rows.sort(key=lambda row: (row[0], row[1]))
     actions.sort(key=lambda event: event.created_at)

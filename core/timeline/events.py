@@ -7,9 +7,11 @@ the same events as the UI.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
+
+from core.friends.contact import Contact, outcome_sentence
 
 THOUGHT = "thought"
 ACTION = "action"
@@ -22,7 +24,8 @@ WAKE = "wake"
 GAP = "gap"
 BODY = "body"
 SURPRISE = "surprise"
-KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP, BODY, SURPRISE)
+CONTACT = "contact"
+KINDS = (THOUGHT, ACTION, MOOD, GOAL, PLAN, MOVE, SLEEP, WAKE, GAP, BODY, SURPRISE, CONTACT)
 
 ACTION_TITLE_LIMIT = 90
 MOOD_MIN_DELTA = 1.0
@@ -228,6 +231,19 @@ def make_surprise(action: str, expected, improved, missed, performed: bool, held
         "chance": round(float(chance), 3),
         "surprise": round(float(surprise), 3),
     })
+
+
+def make_contact(contact: Contact, location: str) -> TimelineEvent:
+    """A contact with a friend: its facts and the fixed sentence about it. The
+    words stay in the friend tables; ``message_ids`` name them."""
+    sentence = outcome_sentence(contact)
+    first = sentence.split(". ")[0].rstrip(".") + "."
+    title = "Jenbina " + first[2:] if first.startswith("I ") else first
+    detail = asdict(contact)
+    detail["message_ids"] = list(contact.message_ids)
+    detail["location"] = location
+    detail["sentence"] = sentence
+    return TimelineEvent(CONTACT, title, detail)
 
 
 def make_gap(gone: timedelta) -> TimelineEvent:
