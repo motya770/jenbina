@@ -16,7 +16,9 @@ with a launcher, that starts and stops the world's own processes.
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -36,6 +38,8 @@ from .scene import (
     safe_speech, time_of_day,
 )
 from .speech import Heard, QuietBridge, answers
+
+logger = logging.getLogger("jenbina.minecraft")
 
 MEMORY_KEY = "minecraft"
 DEATH_SECURITY_PENALTY = 30.0
@@ -444,7 +448,11 @@ class MinecraftWorld:
             # In a talk that never happened nothing was taken up: it waits for the next.
             heard=shown if delivered else ())
         # After the talk itself, so the friend's page reads in order.
-        self._hear(own, friends, heard, now)
+        try:
+            self._hear(own, friends, heard, now)
+        except sqlite3.Error as err:
+            # The talk is on her timeline by now, so it still counts.
+            logger.warning("What more was said in a talk could not be kept (%s).", type(err).__name__)
         if contact.answered:
             self._note_contact(person, contact)
         return Outcome(

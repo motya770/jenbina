@@ -423,6 +423,28 @@ class TestOverheardWaitsForATalk(TalkCase):
         self.assertEqual(self.friends.view(MIRA).overheard, ())
 
 
+class TestLeftoverPiecesThatCannotBeSaved(TalkCase):
+    """The talk is on the timeline by then, so it still counts."""
+
+    def fail_to_keep(self, error):
+        self.bridge.replies = [["One.", "Two.", "Three.", "Four."]]
+        with patch.object(self.mine, "overheard", side_effect=error):
+            return self.talk(scripted_voice(("Hello", True)))
+
+    def test_a_database_error_is_logged_by_its_type_and_the_talk_counts(self):
+        with self.assertLogs("jenbina.minecraft", level="WARNING") as logs:
+            outcome = self.fail_to_keep(sqlite3.OperationalError("MARKED locked"))
+        self.assertTrue(outcome.ok)
+        self.assertTrue(outcome.contact.answered)
+        self.assertEqual(len(self.texts()), 4)          # her line and three of theirs
+        self.assertIn("OperationalError", logs.output[0])
+        self.assertNotIn("MARKED", "".join(logs.output))
+
+    def test_losing_her_still_ends_the_beat(self):
+        with self.assertRaises(NotOwner):
+            self.fail_to_keep(NotOwner("somebody else has her"))
+
+
 class TestTalk(TalkCase):
     def test_an_answered_talk_is_social_contact(self):
         self.bridge.replies = [["Hi!"], ["Bye."]]
