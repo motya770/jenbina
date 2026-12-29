@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from core.friends.names import plain_name
+
 from ..environment_simulator import TimeData, WeatherData
 from ..location_system import Location
 from ..world_state import WorldState
@@ -30,7 +32,6 @@ MAX_PLAYERS = 5
 MAX_SPEECH = 200
 # Shown in place of a line that reads like an attempt to give her orders.
 UNREADABLE = "(something she could not make sense of)"
-PLAIN_NAME = re.compile(r"[A-Za-z0-9_]{3,16}")
 
 # Best first; the same order the bridge uses when she eats.
 FOODS = (
@@ -155,15 +156,6 @@ def _season(now: datetime) -> str:
 
 def best_food(inventory: dict) -> str | None:
     return next((food for food in FOODS if _whole(inventory.get(food), 0) > 0), None)
-
-
-def plain_name(name) -> str | None:
-    """The name if it is a plain Minecraft name, else ``None``.
-
-    Only a plain name is ever shown to her or put in a prompt, so a name can
-    never carry other text.
-    """
-    return name if isinstance(name, str) and PLAIN_NAME.fullmatch(name) else None
 
 
 def safe_speech(text) -> str:
