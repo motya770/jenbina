@@ -13,36 +13,16 @@ from __future__ import annotations
 import json
 import math
 import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Callable
+
+from .inhabitant_files import _write_whole
 
 CALLS_PER_HOUR = 60
 CALLS_PER_DAY = 400
 HOUR_SECONDS = 3600.0
 DAY_SECONDS = 86400.0
-
-
-def _write_whole(path: Path, data: bytes) -> None:
-    """Replace ``path`` with ``data``: whole or not at all. Raises ``OSError``."""
-    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "wb") as out:
-            out.write(data)
-            out.flush()
-            os.fsync(out.fileno())
-        try:
-            os.chmod(temporary, os.stat(path).st_mode & 0o777)     # keep the file as readable as it was
-        except FileNotFoundError:
-            pass
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
 
 
 def _whole_number(value) -> bool:

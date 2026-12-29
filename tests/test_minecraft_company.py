@@ -14,6 +14,9 @@ from unittest.mock import patch
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from core.environment.minecraft.call_meter import CALLS_PER_DAY, CALLS_PER_HOUR, CallMeter
+from core.environment.minecraft.inhabitant_files import (
+    ERROR_MEMORIES, GoodMemories, UnreadableMemory, prepare, profile_name, read_memory,
+)
 from core.environment.minecraft.launcher import LLM_CALL_MARK
 
 CALL = b"Awaiting openai api response from model x\n"
@@ -197,6 +200,128 @@ class TestCallMeter(unittest.TestCase):
         stat = self.log.stat()
         self.assertEqual(state, {"file": [stat.st_dev, stat.st_ino], "offset": stat.st_size,
                                  "calls": [self.now, self.now]})
+
+
+class TestInhabitantFiles(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bots = self.root / "bots"
+        self.good_path = self.root / "inhabitants-memory.json"
+        self.good = GoodMemories(self.good_path)
+
+    def path(self, name):
+        return self.bots / name / "memory.json"
+
+    def save(self, name, **data):
+        self.path(name).parent.mkdir(parents=True, exist_ok=True)
+        self.path(name).write_text(json.dumps(data))
+
+    def load(self, name):
+        return json.loads(self.path(name).read_text())
+
+    def test_a_standing_goal_is_cleared_and_the_rest_stays(self):
+        self.save("Mira", memory="Jenbina likes fog.", turns=[{"role": "user", "content": "Hi"}],
+                  self_prompt="dig forever", self_prompting_state=1, last_sender="Jenbina")
+        prepare(self.bots, "Mira", "")
+        self.assertEqual(self.load("Mira"), {
+            "memory": "Jenbina likes fog.", "turns": [{"role": "user", "content": "Hi"}],
+            "self_prompt": "", "self_prompting_state": 0, "last_sender": "Jenbina"})
+
+    def test_a_file_with_nothing_to_change_is_not_written(self):
+        self.save("Mira", memory="Jenbina likes fog.", turns=[], self_prompt=None, self_prompting_state=0)
+        with patch("os.replace", side_effect=AssertionError("written")):
+            prepare(self.bots, "Mira", "Something older.")
+
+    def test_no_file_yet_stays_no_file(self):
+        prepare(self.bots, "Mira", "Jenbina likes fog.")
+        self.assertFalse(self.path("Mira").exists())
+
+    def test_the_error_line_is_replaced_by_the_last_good_memory(self):
+        for line in ERROR_MEMORIES:
+            self.save("Mira", memory=line)
+            prepare(self.bots, "Mira", "Jenbina likes fog.")
+            self.assertEqual(self.load("Mira")["memory"], "Jenbina likes fog.")
+        self.save("Mira", memory=ERROR_MEMORIES[0])
+        with self.assertLogs("jenbina.minecraft", level="WARNING"):      # nothing good to put back
+            prepare(self.bots, "Mira", "")
+        self.assertEqual(self.load("Mira")["memory"], "")
+
+    def test_the_last_good_memory_is_never_renewed_from_nothing_or_an_error(self):
+        self.save("Mira", memory="Jenbina likes fog.")
+        self.good.renew(self.bots, ["Mira"])
+        for poor in ("", "  ", *ERROR_MEMORIES, None):
+            self.save("Mira", memory=poor)
+            self.good.renew(self.bots, ["Mira"])
+        self.path("Mira").write_text('{"memory": "Jenbina li')      # caught while it is being written
+        self.good.renew(self.bots, ["Mira"])
+        self.assertEqual(GoodMemories(self.good_path).get("Mira"), "Jenbina likes fog.")
+
+    def test_each_one_keeps_their_own_last_good_memory(self):
+        self.save("Mira", memory="Jenbina likes fog.")
+        self.save("Tobin", memory="Stone is by the river.")
+        self.good.renew(self.bots, ["Mira", "Tobin"])
+        self.save("Mira", memory="Jenbina likes rain.")
+        self.good.renew(self.bots, ["Mira"])
+        again = GoodMemories(self.good_path)
+        self.assertEqual((again.get("Mira"), again.get("Tobin")),
+                         ("Jenbina likes rain.", "Stone is by the river."))
+        self.assertEqual(again.get("Elin"), "")
+
+    def test_its_own_file_is_checked_too(self):
+        for text in ("{", "[]", '{"Mira": 7}', '{"Mira": null}', json.dumps({"Mira": ERROR_MEMORIES[0]})):
+            self.good_path.write_text(text)
+            self.assertEqual(GoodMemories(self.good_path).get("Mira"), "", text)
+
+    def test_renewing_never_raises(self):
+        self.save("Mira", memory="Jenbina likes fog.")
+        with patch("os.replace", side_effect=OSError):
+            with self.assertLogs("jenbina.minecraft", level="ERROR") as logs:
+                self.good.renew(self.bots, ["Mira"])
+        self.assertNotIn("fog", " ".join(logs.output))
+
+    def test_unreadable_is_not_the_same_as_not_there_yet(self):
+        self.assertIsNone(read_memory(self.path("Mira")))
+        for text in ("", "{", "[]", '{"memory": 7}', '{"turns": "x"}', '{"turns": [null]}',
+                     '{"turns": [{"role": "user"}]}', '{"turns": [{"role": "x", "content": "Hi"}]}',
+                     '{"turns": [{"role": [], "content": "Hi"}]}',
+                     '{"turns": [{"role": "user", "content": 7}]}'):
+            self.path("Mira").parent.mkdir(parents=True, exist_ok=True)
+            self.path("Mira").write_text(text)
+            with self.assertRaises(UnreadableMemory, msg=text):
+                read_memory(self.path("Mira"))
+        self.path("Mira").write_bytes(b"\xff\xfe{")
+        with self.assertRaises(UnreadableMemory):
+            read_memory(self.path("Mira"))
+        self.path("Mira").unlink()
+        self.path("Mira").mkdir()
+        with self.assertRaises(UnreadableMemory):
+            read_memory(self.path("Mira"))
+
+    def test_what_mindcraft_saves_is_readable(self):
+        for data in ({}, {"memory": None}, {"memory": "", "turns": []},
+                     {"turns": [{"role": "system", "content": "a"}, {"role": "assistant", "content": "b"}]}):
+            self.save("Mira", **data)
+            self.assertEqual(read_memory(self.path("Mira")), data)
+
+    def test_a_failed_write_leaves_the_old_file_whole(self):
+        self.save("Mira", memory="A", self_prompt="dig", self_prompting_state=1)
+        before = self.path("Mira").read_bytes()
+        with patch("os.replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                prepare(self.bots, "Mira", "")
+        self.assertEqual(self.path("Mira").read_bytes(), before)
+        self.assertEqual([path.name for path in self.path("Mira").parent.iterdir()], ["memory.json"])
+
+    def test_the_name_in_a_profile(self):
+        profile = self.root / "mira.json"
+        profile.write_text(json.dumps({"name": "Mira"}))
+        self.assertEqual(profile_name(profile), "Mira")
+        for text in ('{"name": "../Mira"}', '{"name": "Mi"}', '{"name": 7}', "{}", "[]", "{"):
+            profile.write_text(text)
+            with self.assertRaises(ValueError, msg=text):
+                profile_name(profile)
 
 
 if __name__ == "__main__":
