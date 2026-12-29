@@ -173,14 +173,14 @@ def safe_speech(text) -> str:
 
 
 def speech_line(entry) -> str | None:
-    """One heard line as quoted speech, or ``None`` when it cannot be shown."""
+    """That someone spoke, as a fact, or ``None`` when it cannot be told. What
+    they said is not part of her scene: it is kept for her voice alone."""
     if not isinstance(entry, dict):
         return None
     name = plain_name(entry.get("from"))
-    text = safe_speech(entry.get("text"))
-    if not name or not text:
+    if not name:
         return None
-    return f'{name} said to you: "{text}"' if entry.get("whisper") else f'{name} said: "{text}"'
+    return f"{name} said something to you." if entry.get("whisper") else f"{name} said something nearby."
 
 
 def players(observation: dict) -> tuple[list[tuple[str, int]], list[str]]:
@@ -240,8 +240,8 @@ def describe(observation: dict, place: str, home, heard=()) -> list[str]:
         lines.append(f"{name} is {distance} blocks away.")
     for name in elsewhere:
         lines.append(f"{name} is somewhere else in this world.")
-    # What was said is data: it is quoted here and never selects an action.
-    lines.extend(line for line in map(speech_line, heard or ()) if line)
+    # That someone spoke, once each however much they said: never their words.
+    lines.extend(dict.fromkeys(line for line in map(speech_line, heard or ()) if line))
     return lines
 
 

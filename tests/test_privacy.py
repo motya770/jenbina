@@ -397,6 +397,6 @@ class TestHerMemoryHoldsOnlyHerOwnLife(unittest.TestCase):
                 raise AssertionError(f"the voice read her memory ({name})")
 
         self.person.autobiography = Untouchable()
-        text = voice_prompt(self.person, ["You are at Home."], "Mira", [], [])
+        text = voice_prompt(self.person, ["You are at Home."], "Mira", None, [])
         self.assertNotIn("Moments I remember", text)
         self.assertNotIn("shift at the cafe", text)

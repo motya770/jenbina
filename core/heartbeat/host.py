@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterator
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from core.friends.store import FriendStore
 from core.cognition.meta_cognition import MetaCognitiveSystem
 from core.heartbeat.adoption import adopt_existing
 from core.heartbeat.being import build_person
@@ -210,6 +211,8 @@ class JenbinaHost:
         # A real world she lives in (see core/environment/minecraft); None
         # keeps the described Palo Alto world.
         self.world_provider = world_provider
+        # The one place a friend's words are kept; a beat writes it as its owner.
+        self.friends = FriendStore(store)
         self.person: Person
         self.situation = Situation.fresh(clock())
         self.event_log = LifeEventLog(store)
@@ -588,6 +591,7 @@ class JenbinaHost:
                 "event_log": self.event_log, "status": _StatusSink(self),
                 "sleep_config": self.config, "waiting": self._llm_wait.waiting,
                 "world_provider": self.world_provider, "world_memory": s.world,
+                "friends": self.friends.as_owner(tenure.owner),
                 # The mind lock is let go during a beat's waits, so this host
                 # can stop in the middle of one; she must not act after that.
                 "still_hosting": lambda: self._still_has(tenure),

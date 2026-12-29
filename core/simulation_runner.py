@@ -9,7 +9,8 @@ import logging
 import time
 import json
 import re
-from contextlib import nullcontext
+import sqlite3
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +30,7 @@ from core.interaction.chat_handler import generate_proactive_message, history_co
 from core.connect import get_llm
 from core.planning.planning_system import StepEvidence, defer_reason, urgent_needs
 from core.heartbeat.rhythm import should_fall_asleep
-from core.heartbeat.store import address_name
+from core.heartbeat.store import NotOwner, address_name
 from core.learning.prediction import (
     NOTABLE_SURPRISE, Outcome as SeenOutcome, compare, full_needs, improved_needs, parse_prediction,
 )
@@ -73,6 +74,19 @@ class BeatAbandoned(RuntimeError):
 class BeatFailed(RuntimeError):
     """The beat produced no decision she could act on; the host counts it as
     a failed beat."""
+
+
+@contextmanager
+def _keeping_friends():
+    """A real world writes what is said to the friend tables. A write that
+    cannot be made ends the beat: nothing may claim a talk that is not there."""
+    try:
+        yield
+    except NotOwner as err:
+        raise BeatAbandoned("Her host stopped hosting her during this beat.") from err
+    except sqlite3.Error as err:
+        # Only the kind: the database's own message is not ours to vouch for.
+        raise BeatFailed(f"What was said could not be saved ({type(err).__name__}).") from None
 
 
 def usable_choice(action_response) -> str | None:
@@ -547,7 +561,9 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
             world such as MinecraftWorld) with world_memory (its saved dict);
             its perform is given her voice for a talk and still_hosting,
             still_hosting (callable; when it returns False the beat raises
-            BeatAbandoned instead of acting in a real world), world_state_factory
+            BeatAbandoned instead of acting in a real world), friends (the friend
+            tables as this owner writes them; without them she is offered no
+            talk there), world_state_factory
             (callable taking person_location and returning a WorldState, used
             instead of create_comprehensive_world_state; an evaluation replay
             passes one that reads its simulated clock), clock (callable giving
@@ -598,9 +614,11 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
     scene = None
     if provider is not None:
         stage("arriving in the world…")
-        scene = provider.observe(
-            person, context.setdefault("world_memory", {}), context.get("sleep_config"), waiting=waiting,
-        )
+        with _keeping_friends():
+            scene = provider.observe(
+                person, context.setdefault("world_memory", {}), context.get("sleep_config"),
+                waiting=waiting, friends=context.get("friends"),
+            )
     print(f"{'='*60}")
     print(f"  ITERATION {iter_num}")
     print(f"{'='*60}")
@@ -888,10 +906,12 @@ def run_single_iteration_headless(person, llm_json_mode, meta_cognitive_system, 
         # Should she choose to talk with someone there, her lines are hers:
         # written by a voice that reads nothing told to her in private.
         from .environment.minecraft.conversation import Voice
-        outcome = provider.perform(
-            scene, chosen, person, context["world_memory"], waiting=waiting,
-            voice=Voice(person, llm_json_mode), keep_going=still_hosting,
-        )
+        with _keeping_friends():
+            outcome = provider.perform(
+                scene, chosen, person, context["world_memory"], waiting=waiting,
+                voice=Voice(person, llm_json_mode), keep_going=still_hosting,
+                friends=context.get("friends"),
+            )
         print(f"  World outcome ({'ok' if outcome.ok else 'not ok'}): {outcome.summary}")
         action_response["outcome"] = outcome.summary
         action_response["outcome_ok"] = outcome.ok

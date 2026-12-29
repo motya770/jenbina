@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from core.auth.user_db import UserDatabase
+from core.friends.store import OwnedFriends
 from core.heartbeat.being import BeingStateError
 from core.heartbeat.host import (
     _PROCESS_HOST, ChatRefused, JenbinaHost, NotHostingError, process_host,
@@ -306,6 +307,9 @@ class TestBeats(HostCase):
         self.assertIs(context["debug_iterations"], self.host.debug_iterations)
         self.assertIs(context["user_db"], self.user_db)
         self.assertEqual(context["sleep_config"], RhythmConfig())
+        # The friend tables, written as the owner this beat began with.
+        self.assertIsInstance(context["friends"], OwnedFriends)
+        self.assertEqual((context["friends"].owner, context["friends"].being), (self.owner, self.store))
         self.host.stop()
         again = self.make_host()
         self.assertTrue(again.start(threads=False))
