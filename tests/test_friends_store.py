@@ -134,6 +134,13 @@ class TestTalk(FriendCase):
 
 
 class TestOverheard(FriendCase):
+    def test_a_character_the_database_cannot_hold_is_replaced(self):
+        # Half of an emoji: JSON carries it, SQLite cannot bind it as text.
+        self.mine.overheard([("Mira", "psst \ud83d", False)], NOW)
+        self.mine.record_talk(CONTACT_, [("her", "hi \ud83d"), ("friend", "\udc00 yes")], "Home", NOW)
+        self.assertEqual([m.text for m in self.friends.messages("minecraft:Mira")],
+                         ["psst ?", "hi ?", "? yes"])
+
     def test_only_what_her_voice_was_given_counts_as_shown(self):
         self.mine.overheard([("Mira", "One", False)], NOW)
         given = self.friends.view("minecraft:Mira").overheard

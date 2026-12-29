@@ -336,6 +336,7 @@ class TestOddStates(MoveCase):
         yield "heard is a dict", own(lambda o: o.update(heard={"a": "MARKED"}))
         yield "people is a list", own(lambda o: o.update(people=["MARKED"]))
         yield "a person is a list", mira(["MARKED"])
+        yield "half an emoji in a line", mira({"lines": ["me: hi \ud83d", "Mira: MARKED \udc00"]})
         yield "lines are text", mira({"lines": "MARKED", "met": "not a date", "last": 7})
         yield "lines are odd", mira({"lines": [None, 7, "MARKED nobody said"]})
         yield "a name that is not plain", own(lambda o: o["people"].update({"Bad Name": {"lines": ["me: MARKED"]}}))

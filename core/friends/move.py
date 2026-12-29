@@ -175,7 +175,5 @@ def _insert(conn, friend: MovedFriend, now: datetime) -> None:
          friend.met_at.isoformat() if friend.met_at else None,
          friend.last_contact_at.isoformat() if friend.last_contact_at else None,
          (friend.met_at or now).isoformat()))
-    at = (friend.talked_at or now).isoformat()
-    conn.executemany(
-        """INSERT INTO friend_messages (friend_id, "by", form, text, at) VALUES (?, ?, 'said', ?, ?)""",
-        [(friend.friend_id, by, text, at) for by, text in friend.lines])
+    for by, text in friend.lines:
+        FriendStore._insert_message(conn, friend.friend_id, by, "said", text, friend.talked_at or now)

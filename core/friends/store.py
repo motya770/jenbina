@@ -59,6 +59,12 @@ class FriendView:
     overheard: tuple[Message, ...]      # not yet shown to her voice
 
 
+def _storable(text: str) -> str:
+    """``text`` as SQLite can hold it: half of a pair, which JSON can carry,
+    becomes ``?``."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def inhabitant_id(name: str) -> str:
     """The friend id of someone in her Minecraft world."""
     if plain_name(name) is None:
@@ -173,6 +179,14 @@ class FriendStore:
             overheard=tuple(_message(m) for m in overheard),
         )
 
+    @staticmethod
+    def _insert_message(conn: sqlite3.Connection, friend_id: str, by: str, form: str, text: str,
+                        at: datetime) -> int:
+        cursor = conn.execute(
+            'INSERT INTO friend_messages (friend_id, "by", form, text, at) VALUES (?, ?, ?, ?, ?)',
+            (friend_id, by, form, _storable(text), at.isoformat()))
+        return cursor.lastrowid
+
 
 class OwnedFriends(FriendStore):
     """The friend tables as the process that owns her writes them. Every write
@@ -235,11 +249,3 @@ class OwnedFriends(FriendStore):
             """INSERT INTO friends (id, name, closeness, trust, highest, created_at)
                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
             (friend_id, name, START_CLOSENESS, START_TRUST, START_CLOSENESS, now.isoformat()))
-
-    @staticmethod
-    def _insert_message(conn: sqlite3.Connection, friend_id: str, by: str, form: str, text: str,
-                        at: datetime) -> int:
-        cursor = conn.execute(
-            'INSERT INTO friend_messages (friend_id, "by", form, text, at) VALUES (?, ?, ?, ?, ?)',
-            (friend_id, by, form, text, at.isoformat()))
-        return cursor.lastrowid
