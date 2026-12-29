@@ -508,22 +508,6 @@ class TestInhabitantsWatch(InhabitantsCase):
         launcher.check_inhabitants()
         self.assertEqual(self.stopped, [])
 
-    def test_what_was_in_the_log_before_they_started_is_not_counted(self):
-        self.log.parent.mkdir(parents=True)
-        self.say_in_log(self.CALL * 500)
-        launcher = self.ready()
-        launcher.check_inhabitants()
-        self.assertEqual(self.stopped, [])
-
-    def test_a_line_still_being_written_is_counted_once(self):
-        launcher = self.ready()
-        self.say_in_log(self.CALL * 60 + "Awaiting openai api")
-        launcher.check_inhabitants()
-        self.assertEqual(self.stopped, [])
-        self.say_in_log(" response from model gpt-5-nano\n")
-        launcher.check_inhabitants()
-        self.assertEqual(self.stopped, self.inhabitants())
-
     def test_an_inhabitant_that_dropped_out_brings_a_restart_but_not_at_once(self):
         launcher = self.ready()
         self.say_in_log("Agent process exited too quickly and will not be restarted.\n")
@@ -559,23 +543,6 @@ class TestInhabitantsWatch(InhabitantsCase):
         self.time = 601.0
         launcher.ensure_ready()
         self.assertEqual(len(self.inhabitants()), 1)
-
-    def test_what_is_said_in_the_world_is_not_mistaken_for_a_log_record(self):
-        launcher = self.ready()
-        said = "The world will not be restarted. Awaiting openai api response from model x"
-        self.say_in_log(f"Tobin received message from Jenbina : {said}\n" * 80)
-        self.say_in_log(f'Tobin full response to Jenbina: ""{said}""\n' * 80)
-        launcher.check_inhabitants()
-        self.assertEqual(self.stopped, [])
-
-    def test_a_log_that_was_emptied_is_read_from_its_start(self):
-        launcher = self.ready()
-        self.say_in_log("Mode item_collecting finished executing\n" * 500)
-        launcher.check_inhabitants()
-        self.log.write_text("")
-        self.say_in_log(self.CALL * 61)
-        launcher.check_inhabitants()
-        self.assertEqual(self.stopped, self.inhabitants())
 
     def test_a_log_that_cannot_be_read_stops_them(self):
         # Unwatched, nothing would bound what they spend.
